@@ -1037,15 +1037,19 @@ TABLE OF CONTENTS: include preliminary items, every chapter and its subheadings,
 ACADEMIC QUALITY: Produce university textbook-level depth. Formal clear language, meaningful transitions, topic-specific discussion with thorough explanations, critical analysis, relevant theories and examples, credible sources and consistent citations. Do not fabricate sources, quotations, data, research findings, or claims. Avoid repetition, shallow writing and padding. Each next pull must follow this full rule set plus the saved TOC and current chapter's role.
 
 DOCUMENT QUALITY (ALWAYS):
-Write like a professional Word term-paper, not a chatbot.
-- Only section body. No AI voice, prefaces, or meta instructions.
+Write like a professional Microsoft Word undergraduate term paper — clear, natural academic English, not chatbot output.
+- Only the section body. No AI voice, prefaces, meta notes, or instructions to the reader.
+- Vary sentence length and openings. Do not start consecutive paragraphs the same way.
 - Zero repetition of ideas, sentences, paragraphs, or figure labels.
-- Numbered lists under a heading must be 1, 2, 3… in order (never every item as 1.).
-- Headings use ## / ### with exact TOC numbers; do not echo the heading in the first body sentence.
-- Bold key terms on first use with **term**. Sparse italics only when needed.
-- Equations as plain readable lines (K = 1/2 m v^2). Never LaTeX (frac, text, math delimiters, etc.).
-- Figure references once, natural: "As shown in Fig. 2.1, …" — never "Fig. 2.1 Fig. 2.1".
-- No invented citations, HTML, or code fences.'''
+- NUMBERED LISTS (objectives, research questions, recommendations, steps): always sequential 1. 2. 3. 4. … Never repeat 1. for every item.
+- Headings: use ## for chapter titles and ### for numbered subsections (1.1, 1.2, 2.1…) exactly as in the TOC. The renderer converts these; the final paper must not show raw ### marks.
+- Do not echo a heading in the first body sentence under it.
+- Scientific and botanical names in *italics* (e.g. *Erigeron bonariensis*).
+- Bold key terms on first use with **term** only when helpful. Sparse italics otherwise.
+- Equations as plain readable lines (K = 1/2 m v^2). Never LaTeX.
+- Figure references once and naturally: "As shown in Fig. 2.1, …"
+- No invented citations, HTML tags, or code fences.
+- Human tone: informative and careful, like a real student explaining results — not robotic hedging repeated in every paragraph.'''
     prompt_text=(f"Term-paper topic: {title}\nTarget main-body length: {config['pages']} A4 pages from Chapter One through the final chapter; preliminary pages and references are additional.\nRequired chapters: {config['chapters']}.\n"
         f"Cover-page details (leave a blank line for any missing value):\n{cover_lines}\n"
         f"Body font: {config['body_font_size']} pt; Heading 1: {config['heading1_size']} pt ({'bold' if config.get('heading1_bold',True) else 'regular'}); "
@@ -1131,7 +1135,7 @@ def paper_start():
             cur.execute("UPDATE paper_tocs SET toc_text=%s,sections_json=%s::jsonb,updated_at=CURRENT_TIMESTAMP WHERE user_id=%s AND toc_code=%s",
                         (toc_text, json.dumps(sections), int(uid), tc))
         research,sources=search_tavily(prompt_text)
-        prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE — use this exact classic layout (centered throughout):
+        prompt=("""Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE — use this exact classic layout (centered throughout):
 - Full topic/title in bold (or uppercase)
 - BY
 - Student name (bold)
@@ -1140,7 +1144,9 @@ def paper_start():
 - Supervisor / lecturer line
 - Date or academic session
 Leave clear vertical space between blocks so it looks like a formal Word cover. No page number on the cover.
-Then write the remaining preliminary pages (certification/approval, declaration, dedication, acknowledgements, abstract) with centered bold headings and justified body paragraphs. Use lower-case Roman numeral pagination for those pages. Write clear, natural academic language. Do not include the Table of Contents or any chapter content. Do not invent page numbers.\n\n"
+Then write the remaining preliminary pages (certification/approval, declaration, dedication, acknowledgements, abstract) with centered bold headings and justified body paragraphs. Use lower-case Roman numeral pagination for those pages. Write clear, natural academic language. Do not include the Table of Contents or any chapter content. Do not invent page numbers.
+
+"""
                 f"SAVED PROMPT:\n{prompt_text}\n\nResearch notes:\n{research}\n\nWrite the preliminary material only.")
         prelim=remove_duplicate_sections(generate_with_groq(prompt))
         with conn.cursor() as cur:
