@@ -2719,6 +2719,63 @@ def termpaper_editor():
     return send_file(editor_path, mimetype="text/html")
 
 
+
+
+@app.route("/projects/<project_id>", methods=["DELETE"])
+def delete_project(project_id):
+    data = request.get_json(silent=True) or {}
+    uid = data.get("user_id")
+    if not uid or not str(uid).isdigit():
+        return jsonify({"error":"user_id required"}), 400
+    conn=None
+    try:
+        conn=get_db()
+        with conn.cursor() as cur:
+            # Delete matching staged project and associated sections by cascading FK.
+            if data.get("prompt_code") and data.get("toc_code"):
+                cur.execute("""DELETE FROM paper_projects WHERE user_id=%s AND prompt_code=%s AND toc_code=%s""",
+                            (int(uid),str(data["prompt_code"]),str(data["toc_code"])))
+            # Delete ordinary chat session, supporting server session ids.
+            sid=str(data.get("session_id") or project_id)
+            cur.execute("DELETE FROM chat_sessions WHERE user_id=%s AND session_id=%s",(int(uid),sid))
+            cur.execute("DELETE FROM paper_sessions WHERE user_id=%s AND session_id=%s",(int(uid),sid))
+        conn.commit()
+        return jsonify({"deleted":True}),200
+    except Exception as e:
+        if conn: conn.rollback()
+        logger.exception("project delete failed")
+        return jsonify({"error":"Could not delete project"}),500
+    finally:
+        if conn: release_db(conn)
+
+@app.route("/delete-project", methods=["POST"])
+def delete_project_fallback():
+    data=request.get_json(silent=True) or {}
+    return delete_project(str(data.get("project_id") or data.get("session_id") or ""),)
+
+@app.route("/account", methods=["DELETE"])
+def delete_account():
+    data=request.get_json(silent=True) or {}
+    uid=data.get("user_id")
+    if not uid or not str(uid).isdigit(): return jsonify({"error":"user_id required"}),400
+    conn=None
+    try:
+        conn=get_db()
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM users WHERE id=%s",(int(uid),))
+        conn.commit()
+        return jsonify({"deleted":True}),200
+    except Exception:
+        if conn: conn.rollback()
+        logger.exception("account delete failed")
+        return jsonify({"error":"Could not delete account"}),500
+    finally:
+        if conn: release_db(conn)
+
+@app.route("/delete-account", methods=["POST"])
+def delete_account_fallback():
+    return delete_account()
+
 @app.route("/", methods=["GET", "HEAD"])
 def health_check():
     return jsonify({"status": "ok", "message": f"Monkey Scout API running - Groq {GROQ_MODEL}", "groq_keys": len(_groq_clients)}), 200
