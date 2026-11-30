@@ -1022,16 +1022,17 @@ SUBHEADING STYLE AND COMPLETENESS: use bold numbered subheadings (e.g. 2.1, 2.2)
 LIST EXPLANATION RULE: when the prose introduces a list as types, factors, causes, reasons, characteristics, elements, functions, advantages/disadvantages, stages, methods, or similar items that require discussion, explain EACH list item after naming it. A label-only list is incomplete when the context requires explanation. Each item should normally include a clear sentence explaining what it means, why it matters, or how it applies, plus an example when useful. Keep list items under the correct parent subheading; never let list items become accidental numbered headings. Not every list needs expanded explanations: contents pages, objectives, short factual answers, and simple enumerations may remain concise when academically appropriate. Finish the current subheading completely before starting the next one.
 Simple lists use plain 1, 2, 3 numbering, not bold. Nested lists use bold A. and B. labels with explanations only where a parent point has distinct types; at most one nested A/B list in any chapter. Do not add lists merely to satisfy a count if they make the discussion unnatural; preserve the closest applicable pattern and academic relevance.
 COVER PAGE (classic university project layout — match this order and style):
-1. Full topic / title in UPPERCASE or prominent bold, centered.
-2. The word BY (centered).
-3. Student full name (centered, bold).
-4. Registration / matriculation number (centered).
-5. A short submission statement in this spirit (centered, may span several lines):
+Put each of the following on its OWN line (or own short block). Use real line breaks. NEVER write #, ##, ###, ####, markdown heading marks, or any hash characters on the cover.
+1. Full topic / title in UPPERCASE, centered, alone on its line(s).
+2. The word BY alone on its own line, centered.
+3. Student full name alone on its own line, centered (bold if you use **name**).
+4. Registration / matriculation number alone on its own line, centered.
+5. A short submission statement (centered, may span several lines):
    "A PROJECT / TERM PAPER SUBMITTED TO THE DEPARTMENT OF …, FACULTY OF …, [INSTITUTION], IN PARTIAL FULFILMENT OF THE REQUIREMENTS FOR THE AWARD OF …"
    Use only the institution, faculty, department, course and degree details supplied in the cover fields. For any missing item leave a clear blank line ____________________ — never invent names, numbers or institutions.
-6. Supervisor / lecturer line (centered).
-7. Date or academic session (centered).
-Leave generous vertical spacing so the cover reads like a formal Word title page. Do not put a page number on the cover.
+6. Supervisor / lecturer line, centered.
+7. Date or academic session, centered.
+Leave blank lines between these blocks so the cover looks like a formal Word title page. Do not put a page number on the cover. Do not join title, BY, and name on one line.
 PRELIMINARY PAGES: arrange each page heading centered and bold; body paragraphs justified. Use conventional academic order: cover/title page, certification/approval, declaration, dedication, acknowledgements, abstract, then table of contents and any lists of tables/figures/abbreviations. Cover has no page number; following preliminary pages use lower-case Roman numerals; main chapters use Arabic numerals.
 TABLE OF CONTENTS: include preliminary items, every chapter and its subheadings, conclusion/recommendations, references and appendices when relevant. Do not invent page numbers in generated prose. The app will recalculate TOC page numbers from the current rendered/paginated document after each Pull Next or edit/regeneration; preserve TOC entry wording and update matching page values rather than creating a new TOC code.
 ACADEMIC QUALITY: Produce university textbook-level depth. Formal clear language, meaningful transitions, topic-specific discussion with thorough explanations, critical analysis, relevant theories and examples, credible sources and consistent citations. Do not fabricate sources, quotations, data, research findings, or claims. Avoid repetition, shallow writing and padding. Each next pull must follow this full rule set plus the saved TOC and current chapter's role.
@@ -1042,7 +1043,7 @@ Write like a professional Microsoft Word undergraduate term paper — clear, nat
 - Vary sentence length and openings. Do not start consecutive paragraphs the same way.
 - Zero repetition of ideas, sentences, paragraphs, or figure labels.
 - NUMBERED LISTS (objectives, research questions, recommendations, steps): always sequential 1. 2. 3. 4. … Never repeat 1. for every item.
-- Headings: use ## for chapter titles and ### for numbered subsections (1.1, 1.2, 2.1…) exactly as in the TOC. The renderer converts these; the final paper must not show raw ### marks.
+- Headings: use ## for chapter titles and ### for numbered subsections (1.1, 1.2, 2.1…) on their own lines exactly as in the TOC. Never put #### or hash marks mid-sentence or as separators between words (wrong: TITLE#### BY####). The renderer converts proper ##/### lines; raw hashes must never appear in the visible paper.
 - Do not echo a heading in the first body sentence under it.
 - Scientific and botanical names in *italics* (e.g. *Erigeron bonariensis*).
 - Bold key terms on first use with **term** only when helpful. Sparse italics otherwise.
@@ -1135,15 +1136,15 @@ def paper_start():
             cur.execute("UPDATE paper_tocs SET toc_text=%s,sections_json=%s::jsonb,updated_at=CURRENT_TIMESTAMP WHERE user_id=%s AND toc_code=%s",
                         (toc_text, json.dumps(sections), int(uid), tc))
         research,sources=search_tavily(prompt_text)
-        prompt=("""Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE — use this exact classic layout (centered throughout):
-- Full topic/title in bold (or uppercase)
-- BY
-- Student name (bold)
-- Registration / matric number
+        prompt=("""Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE — use this exact classic layout (centered throughout). Each item on its OWN line with real line breaks. NEVER output # ## ### #### or any markdown hash marks anywhere on the cover:
+- Full topic/title in uppercase (own line)
+- BY (own line)
+- Student name (own line)
+- Registration / matric number (own line)
 - Submission statement: "A PROJECT / TERM PAPER SUBMITTED TO THE DEPARTMENT OF …, FACULTY OF …, [INSTITUTION], IN PARTIAL FULFILMENT OF THE REQUIREMENTS FOR …" (use only supplied cover fields; blank line ____________________ for any missing value; never invent details)
-- Supervisor / lecturer line
-- Date or academic session
-Leave clear vertical space between blocks so it looks like a formal Word cover. No page number on the cover.
+- Supervisor / lecturer line (own line)
+- Date or academic session (own line)
+Leave blank lines between blocks so it looks like a formal Word cover. No page number on the cover. Never write TITLE#### BY#### on one line.
 Then write the remaining preliminary pages (certification/approval, declaration, dedication, acknowledgements, abstract) with centered bold headings and justified body paragraphs. Use lower-case Roman numeral pagination for those pages. Write clear, natural academic language. Do not include the Table of Contents or any chapter content. Do not invent page numbers.
 
 """
@@ -2359,6 +2360,12 @@ def normalize_server_text(text: str) -> str:
     text = re.sub(r"\^{([^{}]+)}", r"^\1", text)
     text = re.sub(r"_{([^{}]+)}", r"_\1", text)
     text = re.sub(r"\\+", "", text)  # leftover backslash commands
+
+    # Cover/body failure: TITLE#### BY#### Name → real breaks; strip hash separators
+    text = re.sub(r"#{2,}\s*(?=BY\b)", "\n\n", text, flags=re.I)
+    text = re.sub(r"\bBY\s*#{2,}\s*", "BY\n\n", text, flags=re.I)
+    text = re.sub(r"#{2,}(?=\s*\[)", "\n\n", text)
+    text = re.sub(r"[ \t]*#{2,}[ \t]*", "\n\n", text)
     # Headings that were bold-only lines → markdown h3
     text = re.sub(
         r"^\s*\*\*\s*(\d+(?:\.\d+)*\s*[^\*]+?)\s*\*\*\s*$",
