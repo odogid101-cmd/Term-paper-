@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="en">
+<head>
+<script>
+(function () {
+  try {
+    var path = location.pathname || "";
+    if (/\.html$/i.test(path) && path.toLowerCase() !== "/index.html") {
+      var clean = path.replace(/\.html$/i, "");
+      if (clean.length > 1 && clean.endsWith("/")) clean = clean.slice(0, -1);
+      history.replaceState(null, "", clean + location.search + location.hash);
+    }
+  } catch (e) {}
+})();
+</script>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Admin · Monkey Scout</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#f0f5f2;--card:#fff;--text:#0f172a;--muted:#64748b;--accent:#087447;--accent-soft:rgba(8,116,71,.10);--danger:#dc2626;--border:rgba(15,23,42,.08);--shadow:0 10px 28px rgba(15,23,42,.07);--radius:14px}
+*{box-sizing:border-box;margin:0;padding:0;font-family:Inter,system-ui,sans-serif}
+body{background:var(--bg);background-image:radial-gradient(800px 360px at 0% -10%,rgba(8,116,71,.10),transparent 55%);color:var(--text);min-height:100dvh;padding:16px 14px 48px;max-width:720px;margin:0 auto}
+.header{display:flex;align-items:center;gap:12px;margin-bottom:18px;font-size:17px;font-weight:800}
+.back-btn{width:40px;height:40px;border-radius:11px;border:1px solid var(--border);background:var(--card);display:grid;place-items:center;cursor:pointer;box-shadow:var(--shadow);font-size:18px}
+.badge{margin-left:auto;background:var(--accent-soft);color:var(--accent);font-size:11px;font-weight:700;padding:5px 10px;border-radius:8px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:18px;margin-bottom:12px;box-shadow:var(--shadow)}
+.card h2{font-size:14px;font-weight:700;margin-bottom:12px}
+.card h1{font-size:22px;font-weight:800;margin:0 0 6px;letter-spacing:-0.02em}
+.subtitle{font-size:13px;color:var(--muted);line-height:1.55;margin-bottom:18px}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:12px;font-weight:700;color:#40564a;margin-bottom:6px}
+.field input{width:100%;height:46px;border:1px solid var(--border);border-radius:10px;padding:0 13px;font-size:14px;background:#f8fafc;outline:none}
+.field input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);background:#fff}
+.btn{border:0;border-radius:10px;padding:12px 16px;font-weight:700;font-size:13px;cursor:pointer;background:var(--accent);color:#fff;width:100%}
+.btn.secondary{background:#fff;color:var(--text);border:1px solid var(--border)}
+.btn:disabled{opacity:.55;cursor:wait}
+.btn-row{display:flex;gap:8px}
+.btn-row .btn{width:auto;flex:1}
+.msg{min-height:18px;font-size:12.5px;margin:8px 0 0;line-height:1.4}
+.msg.error{color:var(--danger)}
+.msg.ok{color:var(--accent)}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
+.stat{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px;box-shadow:var(--shadow)}
+.stat .label{font-size:11px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.06em}
+.stat .value{font-size:22px;font-weight:800;margin-top:4px;color:var(--accent)}
+.search-row{display:flex;gap:8px;margin-bottom:12px}
+.search-row input{flex:1;height:42px;border:1px solid var(--border);border-radius:10px;padding:0 12px;font-size:13px;background:#f8fafc;outline:none}
+.user-row{border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:8px;background:#fafcfb}
+.user-row .top{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
+.user-row .name{font-weight:700;font-size:14px}
+.user-row .email{font-size:12px;color:var(--muted);margin-top:2px;word-break:break-all}
+.user-row .meta{font-size:11px;color:var(--muted);margin-top:6px;display:flex;flex-wrap:wrap;gap:8px}
+.tag{display:inline-block;font-size:10px;font-weight:700;padding:3px 7px;border-radius:6px;background:var(--accent-soft);color:var(--accent)}
+.tag.warn{background:rgba(220,38,38,.10);color:var(--danger)}
+.actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.actions button{font-size:12px;padding:8px 10px;width:auto}
+.note{font-size:12px;color:var(--muted);line-height:1.5;margin-top:8px}
+.hidden{display:none!important}
+.modal{position:fixed;inset:0;background:rgba(15,23,42,.45);backdrop-filter:blur(5px);display:none;align-items:center;justify-content:center;z-index:50;padding:16px}
+.modal.show{display:flex}
+.modal-box{background:#fff;border-radius:16px;padding:20px;width:100%;max-width:400px;border:1px solid var(--border);box-shadow:0 20px 48px rgba(15,23,42,.14);max-height:90dvh;overflow-y:auto}
+.modal-box h3{font-size:16px;font-weight:800;margin-bottom:12px}
+.modal-box input{width:100%;border:1px solid var(--border);border-radius:10px;padding:11px 12px;font-size:13px;margin-bottom:10px;background:#f8fafc}
+.step-dot{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin-bottom:10px}
+.step-dot span{width:18px;height:18px;border-radius:50%;background:var(--accent);color:#fff;display:grid;place-items:center;font-size:10px}
+</style>
+</head>
+<body>
+<div class="header">
+  <button class="back-btn" type="button" onclick="window.location='dashboard.html'" aria-label="Back">←</button>
+  Admin
+  <span class="badge" id="adminBadge">Secure</span>
+</div>
+
+<div id="loginEmailStep" class="card">
+  <div class="step-dot"><span>1</span> Admin login</div>
+  <h1>Owner verification</h1>
+  <p class="subtitle">Enter the authorised admin email. A one-time code will be sent (format: <strong>admin</strong> + numbers).</p>
+  <div class="field">
+    <label for="adminEmail">Admin email</label>
+    <input id="adminEmail" type="email" placeholder="admin@email.com" autocomplete="email" value="odogid101@gmail.com">
+  </div>
+  <button class="btn" type="button" id="sendOtpBtn">Send admin code</button>
+  <p class="msg" id="emailMsg" role="status"></p>
+</div>
+
+<div id="loginOtpStep" class="card hidden">
+  <div class="step-dot"><span>2</span> Enter code</div>
+  <h1>Check your inbox</h1>
+  <p class="subtitle">We sent a code like <strong>admin482193</strong> to <span id="otpEmailLabel"></span>. Paste it below.</p>
+  <div class="field">
+    <label for="adminOtp">Admin code</label>
+    <input id="adminOtp" type="text" placeholder="admin000000" autocomplete="one-time-code" autocapitalize="off">
+  </div>
+  <div class="btn-row">
+    <button class="btn secondary" type="button" id="backToEmailBtn">Back</button>
+    <button class="btn" type="button" id="verifyOtpBtn">Verify &amp; enter</button>
+  </div>
+  <p class="msg" id="otpMsg" role="status"></p>
+  <p class="note"><button type="button" id="resendOtpBtn" style="border:0;background:transparent;color:var(--accent);font-weight:700;cursor:pointer;padding:0;">Resend code</button></p>
+</div>
+
+<div id="panel" class="hidden">
+  <div class="stats">
+    <div class="stat"><div class="label">Users</div><div class="value" id="statUsers">—</div></div>
+    <div class="stat"><div class="label">Projects</div><div class="value" id="statProjects">—</div></div>
+    <div class="stat"><div class="label">Sections</div><div class="value" id="statSections">—</div></div>
+    <div class="stat"><div class="label">Suspended</div><div class="value" id="statSuspended">—</div></div>
+  </div>
+  <div class="card">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
+      <h2 style="margin:0">User management</h2>
+      <button class="btn secondary" type="button" id="logoutAdminBtn" style="width:auto;padding:8px 12px;font-size:12px;">Lock admin</button>
+    </div>
+    <div class="search-row">
+      <input id="searchInput" type="search" placeholder="Search username or email…" autocomplete="off">
+      <button class="btn" type="button" id="searchBtn" style="width:auto">Search</button>
+    </div>
+    <div id="userList"></div>
+    <p class="note">Passwords are never displayed. You can set a new password for any user. Credits are currently unlimited for all accounts.</p>
+  </div>
+</div>
+
+<div class="modal" id="editModal">
+  <div class="modal-box">
+    <h3>Edit user</h3>
+    <p style="font-size:12px;color:var(--muted);margin-bottom:12px;" id="editTargetLabel"></p>
+    <div class="field"><label for="editUsername">Username</label><input id="editUsername" type="text" autocomplete="off"></div>
+    <div class="field"><label for="editEmail">Email</label><input id="editEmail" type="email" autocomplete="off"></div>
+    <div class="field"><label for="editPassword">New password (optional)</label><input id="editPassword" type="text" placeholder="Leave blank to keep current · min 8 chars" autocomplete="new-password"></div>
+    <button class="btn" type="button" id="editSaveBtn" style="margin-bottom:8px;">Save changes</button>
+    <button class="btn secondary" type="button" onclick="closeModal('editModal')">Cancel</button>
+    <p class="msg" id="editMsg"></p>
+  </div>
+</div>
+
+<script>
+const API_URL = "https://term-paper-n4kl.onrender.com";
+const SESSION_KEY = "ms_admin_session";
+const SESSION_HOURS = 8;
+let adminId = null;
+let editTargetId = null;
+
+function openModal(id){document.getElementById(id).classList.add("show");}
+function closeModal(id){document.getElementById(id).classList.remove("show");}
+function setMsg(el,text,ok){el.textContent=text||"";el.className="msg "+(ok?"ok":(text?"error":""));}
+function fmtCredits(c){if(c===-1||c===null||c===undefined)return "∞ Unlimited";return String(c);}
+function escapeHtml(s){return String(s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}
+function saveSession(user){sessionStorage.setItem(SESSION_KEY,JSON.stringify({id:user.id,email:user.email,username:user.username,at:Date.now()}));localStorage.setItem("user_id",String(user.id));}
+function loadSession(){try{const data=JSON.parse(sessionStorage.getItem(SESSION_KEY)||"null");if(!data||!data.id||!data.at)return null;if(Date.now()-data.at>SESSION_HOURS*3600*1000){sessionStorage.removeItem(SESSION_KEY);return null;}return data;}catch(_){return null;}}
+function clearSession(){sessionStorage.removeItem(SESSION_KEY);}
+function showLogin(){document.getElementById("loginEmailStep").classList.remove("hidden");document.getElementById("loginOtpStep").classList.add("hidden");document.getElementById("panel").classList.add("hidden");document.getElementById("adminBadge").textContent="Secure";}
+function showOtpStep(email){document.getElementById("loginEmailStep").classList.add("hidden");document.getElementById("loginOtpStep").classList.remove("hidden");document.getElementById("panel").classList.add("hidden");document.getElementById("otpEmailLabel").textContent=email;document.getElementById("adminOtp").value="";document.getElementById("adminOtp").focus();}
+function showPanel(user){adminId=String(user.id);document.getElementById("loginEmailStep").classList.add("hidden");document.getElementById("loginOtpStep").classList.add("hidden");document.getElementById("panel").classList.remove("hidden");document.getElementById("adminBadge").textContent=user.username||"Admin";Promise.all([loadStats(),loadUsers("")]);}
+
+async function requestOtp(){
+  const email=document.getElementById("adminEmail").value.trim().toLowerCase();
+  const msg=document.getElementById("emailMsg");const btn=document.getElementById("sendOtpBtn");
+  setMsg(msg,"");
+  if(!email||!email.includes("@")){setMsg(msg,"Enter a valid email address.");return;}
+  btn.disabled=true;btn.textContent="Sending…";
+  try{
+    const res=await fetch(API_URL+"/admin/request-otp",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email})});
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok)throw new Error(data.error||"Could not send code");
+    setMsg(msg,data.message||"Code sent.",true);showOtpStep(email);
+  }catch(err){setMsg(msg,err.message||"Failed to send code");}
+  finally{btn.disabled=false;btn.textContent="Send admin code";}
+}
+
+async function verifyOtp(){
+  const email=(document.getElementById("otpEmailLabel").textContent||"").trim().toLowerCase();
+  const code=document.getElementById("adminOtp").value.trim();
+  const msg=document.getElementById("otpMsg");const btn=document.getElementById("verifyOtpBtn");
+  setMsg(msg,"");
+  if(!code){setMsg(msg,"Enter the admin code from your email.");return;}
+  btn.disabled=true;btn.textContent="Verifying…";
+  try{
+    const res=await fetch(API_URL+"/admin/verify-otp",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email,code})});
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok)throw new Error(data.error||"Invalid code");
+    saveSession(data.user);showPanel(data.user);
+  }catch(err){setMsg(msg,err.message||"Verification failed");}
+  finally{btn.disabled=false;btn.textContent="Verify & enter";}
+}
+
+async function loadStats(){
+  const res=await fetch(API_URL+"/admin/stats?admin_id="+encodeURIComponent(adminId));
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok)return;
+  document.getElementById("statUsers").textContent=data.total_users??"—";
+  document.getElementById("statProjects").textContent=data.total_projects??"—";
+  document.getElementById("statSections").textContent=data.total_sections??"—";
+  document.getElementById("statSuspended").textContent=data.suspended_users??"—";
+}
+
+async function loadUsers(q){
+  const list=document.getElementById("userList");
+  list.innerHTML="<p class='note'>Loading…</p>";
+  const res=await fetch(API_URL+"/admin/users?admin_id="+encodeURIComponent(adminId)+"&q="+encodeURIComponent(q||""));
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok){list.innerHTML="<p class='note' style='color:var(--danger)'>"+escapeHtml(data.error||"Failed to load users")+"</p>";return;}
+  const users=data.users||[];
+  if(!users.length){list.innerHTML="<p class='note'>No users found.</p>";return;}
+  list.innerHTML=users.map(u=>`
+    <div class="user-row" data-id="${u.id}">
+      <div class="top"><div>
+        <div class="name">${escapeHtml(u.username)} <span style="color:var(--muted);font-weight:500;">#${u.id}</span></div>
+        <div class="email">${escapeHtml(u.email)}</div>
+      </div><div>
+        ${u.is_admin?'<span class="tag">Admin</span>':''}
+        ${u.is_suspended?'<span class="tag warn">Suspended</span>':''}
+        ${!u.is_verified?'<span class="tag warn">Unverified</span>':''}
+      </div></div>
+      <div class="meta">
+        <span>Credits: <strong>${fmtCredits(u.credits)}</strong></span>
+        <span>Joined: ${u.created_at?u.created_at.slice(0,10):"—"}</span>
+        <span>Last login: ${u.last_login?u.last_login.slice(0,10):"—"}</span>
+      </div>
+      <div class="actions">
+        <button class="btn secondary" type="button" data-act="edit">Edit name / email / password</button>
+        <button class="btn secondary" type="button" data-act="toggle-suspend">${u.is_suspended?"Reactivate":"Suspend"}</button>
+      </div>
+    </div>`).join("");
+  list.querySelectorAll("[data-act]").forEach(btn=>{
+    btn.addEventListener("click",()=>{
+      const id=Number(btn.closest(".user-row").dataset.id);
+      const user=users.find(x=>x.id===id);if(!user)return;
+      if(btn.dataset.act==="edit"){
+        editTargetId=id;
+        document.getElementById("editTargetLabel").textContent=user.username+" (#"+id+")";
+        document.getElementById("editUsername").value=user.username||"";
+        document.getElementById("editEmail").value=user.email||"";
+        document.getElementById("editPassword").value="";
+        setMsg(document.getElementById("editMsg"),"");
+        openModal("editModal");
+      }else if(btn.dataset.act==="toggle-suspend"){suspendUser(id,!user.is_suspended);}
+    });
+  });
+}
+
+async function suspendUser(targetId,suspend){
+  if(!confirm(suspend?"Suspend this account?":"Reactivate this account?"))return;
+  const res=await fetch(API_URL+"/admin/suspend",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({admin_id:adminId,target_user_id:targetId,suspend})});
+  const data=await res.json().catch(()=>({}));
+  if(!res.ok){alert(data.error||"Failed");return;}
+  await Promise.all([loadStats(),loadUsers(document.getElementById("searchInput").value.trim())]);
+}
+
+document.getElementById("editSaveBtn").onclick=async()=>{
+  const msg=document.getElementById("editMsg");
+  const body={admin_id:adminId,target_user_id:editTargetId,username:document.getElementById("editUsername").value.trim(),email:document.getElementById("editEmail").value.trim().toLowerCase()};
+  const password=document.getElementById("editPassword").value;if(password)body.password=password;
+  setMsg(msg,"");const btn=document.getElementById("editSaveBtn");btn.disabled=true;
+  try{
+    const res=await fetch(API_URL+"/admin/update-user",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok)throw new Error(data.error||"Update failed");
+    setMsg(msg,"Saved.",true);
+    setTimeout(()=>{closeModal("editModal");loadUsers(document.getElementById("searchInput").value.trim());},600);
+  }catch(err){setMsg(msg,err.message||"Failed");}
+  finally{btn.disabled=false;}
+};
+
+document.getElementById("sendOtpBtn").onclick=requestOtp;
+document.getElementById("verifyOtpBtn").onclick=verifyOtp;
+document.getElementById("resendOtpBtn").onclick=async()=>{document.getElementById("adminEmail").value=document.getElementById("otpEmailLabel").textContent||"";await requestOtp();};
+document.getElementById("backToEmailBtn").onclick=showLogin;
+document.getElementById("logoutAdminBtn").onclick=()=>{clearSession();showLogin();};
+document.getElementById("searchBtn").onclick=()=>loadUsers(document.getElementById("searchInput").value.trim());
+document.getElementById("searchInput").addEventListener("keydown",e=>{if(e.key==="Enter")loadUsers(e.target.value.trim());});
+document.getElementById("adminEmail").addEventListener("keydown",e=>{if(e.key==="Enter")requestOtp();});
+document.getElementById("adminOtp").addEventListener("keydown",e=>{if(e.key==="Enter")verifyOtp();});
+
+(function boot(){const session=loadSession();if(session)showPanel(session);else showLogin();})();
+</script>
+</body>
+</html>
