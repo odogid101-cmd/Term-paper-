@@ -362,6 +362,28 @@ def init_db():
             )
             cur.execute("CREATE INDEX IF NOT EXISTS idx_user_images_user ON user_images(user_id)")
 
+            # Ensure the permanent owner admin account exists with full permissions
+            owner_email = os.environ.get("ADMIN_OWNER_EMAIL", "odogid101@gmail.com").strip().lower()
+            cur.execute("SELECT id FROM users WHERE LOWER(email)=%s", (owner_email,))
+            owner_row = cur.fetchone()
+            if owner_row:
+                cur.execute(
+                    """UPDATE users
+                       SET is_admin=TRUE, is_verified=TRUE, is_suspended=FALSE, credits=-1
+                       WHERE id=%s""",
+                    (owner_row[0],),
+                )
+            else:
+                # Create once on first boot — password is only a fallback; normal admin entry is OTP
+                seed_pw = os.environ.get("ADMIN_SEED_PASSWORD", "MonkeyScoutAdmin2026!")
+                cur.execute(
+                    """INSERT INTO users
+                       (username, email, password_hash, is_verified, is_admin, credits, is_suspended)
+                       VALUES (%s, %s, %s, TRUE, TRUE, -1, FALSE)""",
+                    ("Owner", owner_email, generate_password_hash(seed_pw)),
+                )
+                logger.info("Seeded owner admin account for %s", owner_email)
+
             conn.commit()
     except Exception as e:
         if conn:
@@ -3582,7 +3604,9 @@ def _generate_admin_otp():
 
 @app.route("/admin/request-otp", methods=["POST"])
 def admin_request_otp():
-    """Send admin OTP only to the authorised owner email."""
+    """Send admin OTP only to the authorised owner email.
+    If the owner account does not exist yet, create it automatically with full admin rights.
+    """
     data = request.get_json(silent=True) or {}
     email = str(data.get("email") or "").strip().lower()
     if not email or "@" not in email:
@@ -3600,14 +3624,36 @@ def admin_request_otp():
                 (email,),
             )
             row = cur.fetchone()
+            # Auto-provision the owner account if missing — full admin, verified, unlimited credits
             if not row:
-                return jsonify({"error": "No Monkey Scout account exists for this email. Register first, then retry."}), 404
+                owner_username = "Owner"
+                # Avoid username collision
+                cur.execute("SELECT 1 FROM users WHERE LOWER(username)=%s", (owner_username.lower(),))
+                if cur.fetchone():
+                    owner_username = "Owner_" + "".join(random.choices(string.digits, k=4))
+                # Random password — admin signs in via OTP; password can be reset later from the panel
+                temp_password = "MsAdmin!" + "".join(random.choices(string.ascii_letters + string.digits, k=12))
+                cur.execute(
+                    """INSERT INTO users
+                       (username, email, password_hash, is_verified, is_admin, credits, is_suspended)
+                       VALUES (%s, %s, %s, TRUE, TRUE, -1, FALSE)
+                       RETURNING id, username""",
+                    (owner_username, email, generate_password_hash(temp_password)),
+                )
+                row = cur.fetchone()
+                logger.info("Auto-created owner admin account id=%s email=%s", row[0], email)
+
             otp = _generate_admin_otp()
             exp = datetime.utcnow() + timedelta(minutes=15)
-            # Ensure this account is flagged admin and store OTP on the user row
+            # Always grant full admin on this email and store OTP
             cur.execute(
                 """UPDATE users
-                   SET is_admin=TRUE, otp_code=%s, otp_expires_at=%s
+                   SET is_admin=TRUE,
+                       is_verified=TRUE,
+                       is_suspended=FALSE,
+                       credits=-1,
+                       otp_code=%s,
+                       otp_expires_at=%s
                    WHERE id=%s""",
                 (otp, exp, row[0]),
             )
