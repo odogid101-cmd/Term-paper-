@@ -323,6 +323,45 @@ def init_db():
             if not cur.fetchone():
                 cur.execute("ALTER TABLE users ADD COLUMN last_login TIMESTAMP")
 
+            # Credits + admin flag. -1 means unlimited (current product mode).
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS credits INTEGER NOT NULL DEFAULT -1")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN NOT NULL DEFAULT FALSE")
+            # Ensure every existing user has unlimited credits while payment API is pending
+            cur.execute("UPDATE users SET credits = -1 WHERE credits IS NULL OR credits >= 0")
+
+            # Simple admin audit log
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS admin_audit_log (
+                    id SERIAL PRIMARY KEY,
+                    admin_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    action VARCHAR(80) NOT NULL,
+                    target_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    details TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+
+            # User image library (reusable figures across papers)
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_images (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    url TEXT NOT NULL,
+                    display_url TEXT,
+                    filename VARCHAR(200),
+                    width INTEGER,
+                    height INTEGER,
+                    size_bytes INTEGER,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_user_images_user ON user_images(user_id)")
+
             conn.commit()
     except Exception as e:
         if conn:
@@ -1968,19 +2007,130 @@ def upload_image():
         if not url:
             return jsonify({"error": "ImgBB did not return an image URL."}), 502
 
+        display_url = data.get("display_url") or url
+        width = data.get("width")
+        height = data.get("height")
+        size_val = data.get("size")
+        image_id = None
+
+        # Persist to user library when a signed-in user is provided
+        uid = request.form.get("user_id") or request.args.get("user_id")
+        if uid and str(uid).isdigit() and db_pool:
+            conn = None
+            try:
+                conn = get_db()
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """INSERT INTO user_images (user_id, url, display_url, filename, width, height, size_bytes)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                        (
+                            int(uid),
+                            url,
+                            display_url,
+                            (file.filename or "figure")[:200],
+                            int(width) if width else None,
+                            int(height) if height else None,
+                            int(size_val) if size_val else size,
+                        ),
+                    )
+                    image_id = cur.fetchone()[0]
+                conn.commit()
+            except Exception as save_err:
+                logger.warning("Could not save image to user library: %s", save_err)
+                if conn:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+            finally:
+                if conn:
+                    release_db(conn)
+
         return jsonify({
             "url": url,
-            "display_url": data.get("display_url") or url,
+            "display_url": display_url,
             "delete_url": data.get("delete_url") or "",
-            "width": data.get("width"),
-            "height": data.get("height"),
-            "size": data.get("size"),
+            "width": width,
+            "height": height,
+            "size": size_val,
+            "image_id": image_id,
         }), 200
     except requests.Timeout:
         return jsonify({"error": "Image upload timed out. Try a smaller file."}), 504
     except Exception as e:
         logger.exception("upload-image failed")
         return jsonify({"error": "Could not upload image.", "details": str(e)[:200]}), 500
+
+
+@app.route("/user-library", methods=["GET"])
+def user_library():
+    """Dashboard library: papers, downloadable docs, and reusable images."""
+    uid = request.args.get("user_id")
+    if not uid or not str(uid).isdigit():
+        return jsonify({"papers": [], "images": [], "paper_count": 0, "image_count": 0}), 200
+    conn = None
+    try:
+        conn = get_db()
+        papers = []
+        images = []
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT p.id, pr.title, p.merged, p.updated_at, p.created_at,
+                       (SELECT COUNT(*) FROM paper_sections s WHERE s.project_id = p.id) AS section_count,
+                       CASE WHEN p.merged_content IS NOT NULL AND LENGTH(p.merged_content) > 20 THEN TRUE ELSE FALSE END AS has_document
+                FROM paper_projects p
+                JOIN paper_prompts pr ON pr.prompt_code = p.prompt_code
+                WHERE p.user_id = %s
+                ORDER BY p.updated_at DESC NULLS LAST, p.id DESC
+                LIMIT 60
+                """,
+                (int(uid),),
+            )
+            for r in cur.fetchall():
+                papers.append({
+                    "project_id": r[0],
+                    "title": r[1] or "Untitled paper",
+                    "merged": bool(r[2]),
+                    "updated_at": r[3].isoformat() if r[3] else None,
+                    "created_at": r[4].isoformat() if r[4] else None,
+                    "section_count": int(r[5] or 0),
+                    "has_document": bool(r[6]),
+                    "download_word_url": f"/api/monkey-scout/export/docx?project_id={r[0]}&user_id={uid}" if r[6] else None,
+                    "download_pdf_hint": "Use Print / Save as PDF from the editor after opening the project" if r[6] else None,
+                })
+            cur.execute(
+                """
+                SELECT id, url, display_url, filename, width, height, created_at
+                FROM user_images
+                WHERE user_id = %s
+                ORDER BY created_at DESC
+                LIMIT 100
+                """,
+                (int(uid),),
+            )
+            for r in cur.fetchall():
+                images.append({
+                    "id": r[0],
+                    "url": r[1],
+                    "display_url": r[2] or r[1],
+                    "filename": r[3] or "image",
+                    "width": r[4],
+                    "height": r[5],
+                    "created_at": r[6].isoformat() if r[6] else None,
+                })
+        return jsonify({
+            "papers": papers,
+            "images": images,
+            "paper_count": len(papers),
+            "image_count": len(images),
+        }), 200
+    except Exception as e:
+        logger.exception("user_library failed")
+        return jsonify({"papers": [], "images": [], "paper_count": 0, "image_count": 0, "error": str(e)[:200]}), 200
+    finally:
+        if conn:
+            release_db(conn)
 
 
 def generate_otp(prefix):
@@ -3179,21 +3329,456 @@ def push_broadcast():
 
 
 @app.route("/me", methods=["GET"])
-@cache.cached(timeout=300, query_string=True)
+@cache.cached(timeout=60, query_string=True)
 def get_me():
     uid = request.args.get("user_id")
     if not uid or not str(uid).isdigit():
-        return jsonify({"user": {"id": 0, "username": "Guest", "email": "guest@monkeyscout.com"}}), 200
+        return jsonify({"user": {"id": 0, "username": "Guest", "email": "guest@monkeyscout.com", "credits": -1, "is_admin": False}}), 200
 
     conn = None
     try:
         conn = get_db()
         with conn.cursor() as cur:
-            cur.execute("SELECT id,username,email,is_verified FROM users WHERE id=%s", (int(uid),))
+            cur.execute(
+                "SELECT id,username,email,is_verified,COALESCE(credits,-1),COALESCE(is_admin,FALSE),COALESCE(is_suspended,FALSE) FROM users WHERE id=%s",
+                (int(uid),),
+            )
             r = cur.fetchone()
             if not r:
                 return jsonify({"error": "Not found"}), 404
-        return jsonify({"user": {"id": r[0], "username": r[1], "email": r[2], "is_verified": r[3]}}), 200
+        return jsonify({
+            "user": {
+                "id": r[0],
+                "username": r[1],
+                "email": r[2],
+                "is_verified": r[3],
+                "credits": r[4] if r[4] is not None else -1,
+                "is_admin": bool(r[5]),
+                "is_suspended": bool(r[6]),
+            }
+        }), 200
+    finally:
+        if conn:
+            release_db(conn)
+
+
+def _require_admin(uid):
+    """Return (user_row, error_response). user_row is (id, username, is_admin) when ok."""
+    if not uid or not str(uid).isdigit():
+        return None, (jsonify({"error": "Admin authentication required"}), 401)
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, username, COALESCE(is_admin,FALSE) FROM users WHERE id=%s",
+                (int(uid),),
+            )
+            row = cur.fetchone()
+        if not row:
+            return None, (jsonify({"error": "User not found"}), 404)
+        if not row[2]:
+            return None, (jsonify({"error": "Admin access denied"}), 403)
+        return row, None
+    finally:
+        if conn:
+            release_db(conn)
+
+
+def _admin_log(admin_id, action, target_user_id=None, details=""):
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO admin_audit_log (admin_user_id, action, target_user_id, details) VALUES (%s,%s,%s,%s)",
+                (admin_id, action[:80], target_user_id, (details or "")[:2000]),
+            )
+        conn.commit()
+    except Exception as e:
+        logger.warning(f"Admin audit log failed: {e}")
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/admin/users", methods=["GET"])
+def admin_list_users():
+    uid = request.args.get("admin_id") or request.args.get("user_id")
+    admin, err = _require_admin(uid)
+    if err:
+        return err
+    q = str(request.args.get("q") or "").strip()
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            if q:
+                like = f"%{q}%"
+                cur.execute(
+                    """SELECT id, username, email, is_verified, COALESCE(credits,-1), COALESCE(is_admin,FALSE),
+                              COALESCE(is_suspended,FALSE), created_at, last_login
+                       FROM users
+                       WHERE username ILIKE %s OR email ILIKE %s
+                       ORDER BY id DESC LIMIT 200""",
+                    (like, like),
+                )
+            else:
+                cur.execute(
+                    """SELECT id, username, email, is_verified, COALESCE(credits,-1), COALESCE(is_admin,FALSE),
+                              COALESCE(is_suspended,FALSE), created_at, last_login
+                       FROM users ORDER BY id DESC LIMIT 200"""
+                )
+            rows = cur.fetchall()
+        users = []
+        for r in rows:
+            users.append({
+                "id": r[0],
+                "username": r[1],
+                "email": r[2],
+                "is_verified": r[3],
+                "credits": r[4],
+                "is_admin": bool(r[5]),
+                "is_suspended": bool(r[6]),
+                "created_at": r[7].isoformat() if r[7] else None,
+                "last_login": r[8].isoformat() if r[8] else None,
+            })
+        return jsonify({"users": users, "count": len(users)}), 200
+    except Exception as e:
+        logger.exception("admin_list_users")
+        return jsonify({"error": "Could not load users", "details": str(e)[:200]}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/admin/adjust-credits", methods=["POST"])
+def admin_adjust_credits():
+    data = request.get_json(silent=True) or {}
+    admin_id = data.get("admin_id") or data.get("user_id")
+    admin, err = _require_admin(admin_id)
+    if err:
+        return err
+    target = data.get("target_user_id")
+    # -1 = unlimited
+    try:
+        new_credits = int(data.get("credits", -1))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid credits value"}), 400
+    reason = str(data.get("reason") or "").strip()
+    if not reason:
+        return jsonify({"error": "A reason is required for credit adjustments"}), 400
+    if not target or not str(target).isdigit():
+        return jsonify({"error": "target_user_id required"}), 400
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET credits=%s WHERE id=%s RETURNING id, username, credits",
+                (new_credits, int(target)),
+            )
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"error": "Target user not found"}), 404
+        conn.commit()
+        _admin_log(admin[0], "adjust_credits", int(target), f"credits={new_credits}; reason={reason}")
+        return jsonify({
+            "message": "Credits updated",
+            "user_id": row[0],
+            "username": row[1],
+            "credits": row[2],
+        }), 200
+    except Exception as e:
+        _safe_rollback(conn)
+        logger.exception("admin_adjust_credits")
+        return jsonify({"error": "Could not update credits"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/admin/suspend", methods=["POST"])
+def admin_suspend_user():
+    data = request.get_json(silent=True) or {}
+    admin_id = data.get("admin_id") or data.get("user_id")
+    admin, err = _require_admin(admin_id)
+    if err:
+        return err
+    target = data.get("target_user_id")
+    suspend = bool(data.get("suspend", True))
+    if not target or not str(target).isdigit():
+        return jsonify({"error": "target_user_id required"}), 400
+    if int(target) == int(admin[0]):
+        return jsonify({"error": "You cannot suspend your own admin account"}), 400
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE users SET is_suspended=%s WHERE id=%s RETURNING id, username, is_suspended",
+                (suspend, int(target)),
+            )
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"error": "Target user not found"}), 404
+        conn.commit()
+        _admin_log(admin[0], "suspend" if suspend else "reactivate", int(target), "")
+        return jsonify({"message": "Account updated", "user_id": row[0], "username": row[1], "is_suspended": row[2]}), 200
+    except Exception as e:
+        _safe_rollback(conn)
+        return jsonify({"error": "Could not update account"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/admin/stats", methods=["GET"])
+def admin_stats():
+    uid = request.args.get("admin_id") or request.args.get("user_id")
+    admin, err = _require_admin(uid)
+    if err:
+        return err
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM users")
+            total_users = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM paper_projects")
+            total_projects = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM paper_sections")
+            total_sections = cur.fetchone()[0]
+            cur.execute("SELECT COUNT(*) FROM users WHERE COALESCE(is_suspended,FALSE)=TRUE")
+            suspended = cur.fetchone()[0]
+        return jsonify({
+            "total_users": total_users,
+            "total_projects": total_projects,
+            "total_sections": total_sections,
+            "suspended_users": suspended,
+            "credits_mode": "unlimited",
+        }), 200
+    except Exception as e:
+        logger.exception("admin_stats")
+        return jsonify({"error": "Could not load stats"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+# Primary owner email for admin OTP access
+ADMIN_OWNER_EMAIL = os.environ.get("ADMIN_OWNER_EMAIL", "odogid101@gmail.com").strip().lower()
+
+
+def _generate_admin_otp():
+    """OTP format: admin + 6 digits, e.g. admin482193"""
+    return "admin" + "".join(random.choices(string.digits, k=6))
+
+
+@app.route("/admin/request-otp", methods=["POST"])
+def admin_request_otp():
+    """Send admin OTP only to the authorised owner email."""
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email") or "").strip().lower()
+    if not email or "@" not in email:
+        return jsonify({"error": "Enter a valid email address"}), 400
+    if email != ADMIN_OWNER_EMAIL:
+        # Do not reveal which emails are valid
+        return jsonify({"error": "This email is not authorised for admin access"}), 403
+
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, username FROM users WHERE LOWER(email)=%s",
+                (email,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"error": "No Monkey Scout account exists for this email. Register first, then retry."}), 404
+            otp = _generate_admin_otp()
+            exp = datetime.utcnow() + timedelta(minutes=15)
+            # Ensure this account is flagged admin and store OTP on the user row
+            cur.execute(
+                """UPDATE users
+                   SET is_admin=TRUE, otp_code=%s, otp_expires_at=%s
+                   WHERE id=%s""",
+                (otp, exp, row[0]),
+            )
+        conn.commit()
+        sent = send_email(
+            email,
+            "Monkey Scout Admin Login Code",
+            f"""
+            <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px">
+              <h2 style="color:#075b3d;margin:0 0 12px">Admin verification</h2>
+              <p style="color:#334155;line-height:1.55">Use this one-time code to open the Monkey Scout admin panel. It expires in 15 minutes.</p>
+              <p style="font-size:28px;font-weight:800;letter-spacing:2px;color:#075b3d;margin:20px 0">{otp}</p>
+              <p style="color:#64748b;font-size:13px">If you did not request this, ignore this email.</p>
+            </div>
+            """,
+        )
+        if not sent:
+            return jsonify({"error": "Could not send the admin code. Check RESEND_API_KEY configuration."}), 502
+        _admin_log(row[0], "admin_otp_sent", row[0], f"email={email}")
+        return jsonify({
+            "message": "Admin code sent. Check your inbox.",
+            "email": email,
+            "expires_in_minutes": 15,
+        }), 200
+    except Exception as e:
+        _safe_rollback(conn)
+        logger.exception("admin_request_otp")
+        return jsonify({"error": "Could not send admin code", "details": str(e)[:200]}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/admin/verify-otp", methods=["POST"])
+def admin_verify_otp():
+    """Verify admin OTP and return the admin user payload for the panel."""
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email") or "").strip().lower()
+    code = str(data.get("code") or data.get("otp") or "").strip().lower()
+    if not email or not code:
+        return jsonify({"error": "Email and admin code are required"}), 400
+    if email != ADMIN_OWNER_EMAIL:
+        return jsonify({"error": "This email is not authorised for admin access"}), 403
+    # Normalise: accept "admin123456" or "ADMIN123456"
+    code = code.replace(" ", "")
+    if not code.startswith("admin"):
+        code = "admin" + code  # allow pasting only the digits
+
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT id, username, email, otp_code, otp_expires_at, COALESCE(is_admin,FALSE)
+                   FROM users WHERE LOWER(email)=%s""",
+                (email,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"error": "Account not found"}), 404
+            stored = str(row[3] or "").strip().lower()
+            exp = row[4]
+            if not stored or stored != code.lower():
+                return jsonify({"error": "Invalid admin code"}), 400
+            if not exp or datetime.utcnow() > exp:
+                return jsonify({"error": "Admin code has expired. Request a new one."}), 400
+            # Clear OTP and confirm admin flag
+            cur.execute(
+                """UPDATE users
+                   SET is_admin=TRUE, otp_code=NULL, otp_expires_at=NULL, last_login=CURRENT_TIMESTAMP
+                   WHERE id=%s""",
+                (row[0],),
+            )
+        conn.commit()
+        _admin_log(row[0], "admin_login", row[0], "otp_ok")
+        return jsonify({
+            "message": "Admin access granted",
+            "user": {
+                "id": row[0],
+                "username": row[1],
+                "email": row[2],
+                "is_admin": True,
+            },
+        }), 200
+    except Exception as e:
+        _safe_rollback(conn)
+        logger.exception("admin_verify_otp")
+        return jsonify({"error": "Verification failed"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/admin/update-user", methods=["POST"])
+def admin_update_user():
+    """Admin can change a user's username, email, and/or password."""
+    data = request.get_json(silent=True) or {}
+    admin_id = data.get("admin_id") or data.get("user_id")
+    admin, err = _require_admin(admin_id)
+    if err:
+        return err
+    target = data.get("target_user_id")
+    if not target or not str(target).isdigit():
+        return jsonify({"error": "target_user_id required"}), 400
+
+    new_username = data.get("username")
+    new_email = data.get("email")
+    new_password = data.get("password")
+
+    if new_username is not None:
+        new_username = str(new_username).strip()
+        if len(new_username) < 2 or len(new_username) > 100:
+            return jsonify({"error": "Username must be 2–100 characters"}), 400
+    if new_email is not None:
+        new_email = str(new_email).strip().lower()
+        if "@" not in new_email or len(new_email) > 255:
+            return jsonify({"error": "Invalid email address"}), 400
+    if new_password is not None:
+        new_password = str(new_password)
+        if len(new_password) < 8:
+            return jsonify({"error": "Password must be at least 8 characters"}), 400
+
+    if new_username is None and new_email is None and new_password is None:
+        return jsonify({"error": "Provide username, email, and/or password to update"}), 400
+
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("SELECT id, username, email FROM users WHERE id=%s", (int(target),))
+            existing = cur.fetchone()
+            if not existing:
+                return jsonify({"error": "Target user not found"}), 404
+
+            sets = []
+            params = []
+            if new_username is not None:
+                sets.append("username=%s")
+                params.append(new_username)
+            if new_email is not None:
+                sets.append("email=%s")
+                params.append(new_email)
+            if new_password is not None:
+                sets.append("password_hash=%s")
+                params.append(generate_password_hash(new_password))
+            params.append(int(target))
+            cur.execute(
+                f"UPDATE users SET {', '.join(sets)} WHERE id=%s RETURNING id, username, email",
+                tuple(params),
+            )
+            updated = cur.fetchone()
+        conn.commit()
+        detail_parts = []
+        if new_username is not None:
+            detail_parts.append(f"username:{existing[1]}→{new_username}")
+        if new_email is not None:
+            detail_parts.append(f"email:{existing[2]}→{new_email}")
+        if new_password is not None:
+            detail_parts.append("password:updated")
+        _admin_log(admin[0], "update_user", int(target), "; ".join(detail_parts))
+        return jsonify({
+            "message": "User updated",
+            "user": {"id": updated[0], "username": updated[1], "email": updated[2]},
+        }), 200
+    except psycopg2.IntegrityError:
+        _safe_rollback(conn)
+        return jsonify({"error": "Username or email already in use"}), 400
+    except Exception as e:
+        _safe_rollback(conn)
+        logger.exception("admin_update_user")
+        return jsonify({"error": "Could not update user"}), 500
     finally:
         if conn:
             release_db(conn)
