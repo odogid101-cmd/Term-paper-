@@ -2605,14 +2605,75 @@ def _chapter_continuity_summary(text, max_chars=900):
     return summary
 
 
+def _collapse_progressive_lines(text):
+    """Collapse streamed partial lines where each line is a longer prefix of the next (common on References)."""
+    out = []
+    for line in str(text or "").splitlines():
+        cur = line.strip()
+        if not cur:
+            out.append(line)
+            continue
+        if out:
+            prev = out[-1].strip()
+            if prev and cur.startswith(prev) and 0 < (len(cur) - len(prev)) < 100:
+                out[-1] = line
+                continue
+            if prev and prev.startswith(cur) and 0 < (len(prev) - len(cur)) < 100:
+                continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def _normalize_markdown_headings(text):
+    """Convert #### / ##### etc. to ### so clients never show raw hash markers."""
+    return re.sub(r"(?m)^\s*#{1,6}\s+", "### ", str(text or ""))
+
+
+def _renumber_all_ones_lists(text):
+    """Renumber runs of '1.' list items (even with blank lines between) to 1,2,3…"""
+    lines = str(text or "").splitlines()
+    out = []
+    i = 0
+    while i < len(lines):
+        m = re.match(r"^(\s*)1[.)]\s+(.+)$", lines[i])
+        if not m:
+            out.append(lines[i])
+            i += 1
+            continue
+        indent, body = m.group(1), m.group(2)
+        block = [body]
+        j = i + 1
+        while j < len(lines):
+            if not lines[j].strip():
+                j += 1
+                continue
+            m2 = re.match(r"^(\s*)1[.)]\s+(.+)$", lines[j])
+            if m2 and m2.group(1) == indent:
+                block.append(m2.group(2))
+                j += 1
+                continue
+            break
+        if len(block) >= 2:
+            for n, b in enumerate(block, 1):
+                out.append(f"{indent}{n}. {b}")
+            i = j
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out)
+
+
 def _dedupe_repeated_headings(text):
     """Remove repeated identical heading lines without touching repeated prose."""
+    text = _collapse_progressive_lines(text)
+    text = _normalize_markdown_headings(text)
+    text = _renumber_all_ones_lists(text)
     seen = set()
     output = []
     for line in str(text or "").splitlines():
-        is_heading = bool(re.match(r"^\s*#{1,4}\s+", line) or re.match(r"^\s*\*\*.+\*\*\s*$", line) or re.match(r"^\s*\d+(?:\.\d+)+[.)]?\s+", line))
+        is_heading = bool(re.match(r"^\s*#{1,6}\s+", line) or re.match(r"^\s*\*\*.+\*\*\s*$", line) or re.match(r"^\s*\d+(?:\.\d+)+[.)]?\s+", line))
         if is_heading:
-            key = re.sub(r"^\s*#{1,4}\s*", "", line).strip().strip("*").strip()
+            key = re.sub(r"^\s*#{1,6}\s*", "", line).strip().strip("*").strip()
             key = re.sub(r"\s+", " ", key).casefold()
             if key and key in seen:
                 continue
