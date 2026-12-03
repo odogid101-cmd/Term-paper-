@@ -2,6 +2,7 @@ import os
 import json
 import re
 import random
+import secrets
 import string
 import logging
 import functools
@@ -327,8 +328,19 @@ def init_db():
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS credits INTEGER NOT NULL DEFAULT -1")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE")
             cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN NOT NULL DEFAULT FALSE")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT FALSE")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS guest_device_id VARCHAR(80)")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS guest_expires_at TIMESTAMP")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_users_guest_device ON users(guest_device_id) WHERE is_guest = TRUE")
             # Ensure every existing user has unlimited credits while payment API is pending
             cur.execute("UPDATE users SET credits = -1 WHERE credits IS NULL OR credits >= 0")
+            # Expire old guest rows (best-effort cleanup on boot)
+            cur.execute(
+                """DELETE FROM users
+                   WHERE is_guest = TRUE
+                     AND guest_expires_at IS NOT NULL
+                     AND guest_expires_at < CURRENT_TIMESTAMP"""
+            )
 
             # Simple admin audit log
             cur.execute(
@@ -3158,13 +3170,21 @@ def login():
         conn = get_db()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id,username,email,password_hash,is_verified FROM users WHERE LOWER(email)=%s OR LOWER(username)=%s",
+                """SELECT id, username, email, password_hash, is_verified,
+                          COALESCE(is_admin,FALSE), COALESCE(is_guest,FALSE)
+                   FROM users WHERE LOWER(email)=%s OR LOWER(username)=%s""",
                 (ident, ident),
             )
             r = cur.fetchone()
 
         if not r or not check_password_hash(r[3], pwd):
             return jsonify({"error": "Invalid credentials"}), 401
+        if r[6]:
+            return jsonify({"error": "Guest sessions cannot sign in. Create a real account."}), 403
+        # Owner / pure admin is admin-panel only — not a normal dashboard account
+        owner_email = os.environ.get("ADMIN_OWNER_EMAIL", "odogid101@gmail.com").strip().lower()
+        if r[5] and str(r[2]).strip().lower() == owner_email:
+            return jsonify({"error": "This is the admin owner account. Use the Admin panel (OTP login), not the app dashboard."}), 403
         if not r[4]:
             return jsonify({"error": "Verify email first"}), 403
 
@@ -3179,9 +3199,180 @@ def login():
             {
                 "message": "Login ok",
                 "user_id": r[0],
-                "user": {"id": r[0], "username": r[1], "email": r[2]},
+                "user": {"id": r[0], "username": r[1], "email": r[2], "is_admin": bool(r[5]), "is_guest": False},
             }
         ), 200
+    finally:
+        if conn:
+            release_db(conn)
+
+
+GUEST_TTL_HOURS = 4
+
+
+def _purge_expired_guests(cur):
+    cur.execute(
+        """DELETE FROM users
+           WHERE is_guest = TRUE
+             AND guest_expires_at IS NOT NULL
+             AND guest_expires_at < CURRENT_TIMESTAMP"""
+    )
+
+
+@app.route("/guest/session", methods=["POST"])
+def guest_session():
+    """Create or resume a device-local guest account (4-hour lifetime)."""
+    data = request.get_json(silent=True) or {}
+    device_id = str(data.get("device_id") or "").strip()
+    if not device_id or len(device_id) < 8 or len(device_id) > 80:
+        return jsonify({"error": "Valid device_id required"}), 400
+
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            _purge_expired_guests(cur)
+            cur.execute(
+                """SELECT id, username, email, guest_expires_at
+                   FROM users
+                   WHERE is_guest = TRUE AND guest_device_id = %s
+                   ORDER BY id DESC LIMIT 1""",
+                (device_id,),
+            )
+            row = cur.fetchone()
+            now = datetime.utcnow()
+            if row and row[3] and row[3] > now:
+                # Refresh expiry window while actively used
+                new_exp = now + timedelta(hours=GUEST_TTL_HOURS)
+                cur.execute(
+                    "UPDATE users SET guest_expires_at=%s, last_login=%s WHERE id=%s",
+                    (new_exp, now, row[0]),
+                )
+                conn.commit()
+                return jsonify({
+                    "user_id": row[0],
+                    "user": {
+                        "id": row[0],
+                        "username": row[1],
+                        "email": row[2],
+                        "is_guest": True,
+                        "expires_at": new_exp.isoformat() + "Z",
+                    },
+                    "expires_at": new_exp.isoformat() + "Z",
+                    "resumed": True,
+                }), 200
+
+            # Expired or missing → create a fresh guest bound to this device only
+            if row:
+                cur.execute("DELETE FROM users WHERE id=%s AND is_guest=TRUE", (row[0],))
+
+            exp = now + timedelta(hours=GUEST_TTL_HOURS)
+            uname = "Guest_" + device_id[:8]
+            email = f"guest_{device_id[:32].lower()}@guest.local"
+            # Unique-safe username
+            cur.execute("SELECT 1 FROM users WHERE LOWER(username)=%s", (uname.lower(),))
+            if cur.fetchone():
+                uname = "Guest_" + "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
+            cur.execute(
+                """INSERT INTO users
+                   (username, email, password_hash, is_verified, is_admin, credits, is_suspended,
+                    is_guest, guest_device_id, guest_expires_at, last_login)
+                   VALUES (%s,%s,%s,TRUE,FALSE,-1,FALSE,TRUE,%s,%s,%s)
+                   RETURNING id, username, email""",
+                (uname, email, generate_password_hash(secrets.token_urlsafe(24)), device_id, exp, now),
+            )
+            created = cur.fetchone()
+        conn.commit()
+        return jsonify({
+            "user_id": created[0],
+            "user": {
+                "id": created[0],
+                "username": created[1],
+                "email": created[2],
+                "is_guest": True,
+                "expires_at": exp.isoformat() + "Z",
+            },
+            "expires_at": exp.isoformat() + "Z",
+            "resumed": False,
+        }), 201
+    except Exception as e:
+        _safe_rollback(conn)
+        logger.exception("guest_session")
+        return jsonify({"error": "Could not start guest session", "details": str(e)[:200]}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/guest/claim", methods=["POST"])
+def guest_claim():
+    """Move all guest work into a real account and delete the guest user."""
+    data = request.get_json(silent=True) or {}
+    real_uid = data.get("user_id")
+    guest_uid = data.get("guest_user_id")
+    device_id = str(data.get("device_id") or "").strip()
+    if not real_uid or not str(real_uid).isdigit():
+        return jsonify({"error": "user_id required"}), 400
+    if not guest_uid or not str(guest_uid).isdigit():
+        return jsonify({"error": "guest_user_id required"}), 400
+    if int(real_uid) == int(guest_uid):
+        return jsonify({"error": "Invalid claim targets"}), 400
+
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            _purge_expired_guests(cur)
+            cur.execute(
+                """SELECT id, COALESCE(is_guest,FALSE), guest_device_id, guest_expires_at
+                   FROM users WHERE id=%s""",
+                (int(guest_uid),),
+            )
+            g = cur.fetchone()
+            if not g or not g[1]:
+                return jsonify({"message": "No guest work to claim", "claimed": False}), 200
+            if device_id and g[2] and g[2] != device_id:
+                return jsonify({"error": "Guest session does not belong to this device"}), 403
+            if g[3] and g[3] < datetime.utcnow():
+                cur.execute("DELETE FROM users WHERE id=%s AND is_guest=TRUE", (int(guest_uid),))
+                conn.commit()
+                return jsonify({"error": "Guest session expired. Work was cleared after 4 hours."}), 410
+
+            cur.execute(
+                "SELECT id, COALESCE(is_guest,FALSE), COALESCE(is_admin,FALSE), email FROM users WHERE id=%s",
+                (int(real_uid),),
+            )
+            u = cur.fetchone()
+            if not u or u[1]:
+                return jsonify({"error": "Target account is invalid"}), 400
+            owner_email = os.environ.get("ADMIN_OWNER_EMAIL", "odogid101@gmail.com").strip().lower()
+            if u[2] and str(u[3]).strip().lower() == owner_email:
+                return jsonify({"error": "Cannot claim guest work into the admin owner account"}), 403
+
+            # Reassign guest-owned rows to the real user
+            for table, col in (
+                ("paper_prompts", "user_id"),
+                ("paper_tocs", "user_id"),
+                ("paper_projects", "user_id"),
+                ("paper_sessions", "user_id"),
+                ("user_images", "user_id"),
+            ):
+                try:
+                    cur.execute(
+                        f"UPDATE {table} SET {col}=%s WHERE {col}=%s",
+                        (int(real_uid), int(guest_uid)),
+                    )
+                except Exception:
+                    # Table may not exist in older DBs
+                    pass
+
+            cur.execute("DELETE FROM users WHERE id=%s AND is_guest=TRUE", (int(guest_uid),))
+        conn.commit()
+        return jsonify({"message": "Guest work moved into your account", "claimed": True}), 200
+    except Exception as e:
+        _safe_rollback(conn)
+        logger.exception("guest_claim")
+        return jsonify({"error": "Could not claim guest work", "details": str(e)[:200]}), 500
     finally:
         if conn:
             release_db(conn)
@@ -3416,19 +3607,27 @@ def push_broadcast():
 def get_me():
     uid = request.args.get("user_id")
     if not uid or not str(uid).isdigit():
-        return jsonify({"user": {"id": 0, "username": "Guest", "email": "guest@monkeyscout.com", "credits": -1, "is_admin": False}}), 200
+        return jsonify({"user": {"id": 0, "username": "Guest", "email": "guest@monkeyscout.com", "credits": -1, "is_admin": False, "is_guest": True}}), 200
 
     conn = None
     try:
         conn = get_db()
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT id,username,email,is_verified,COALESCE(credits,-1),COALESCE(is_admin,FALSE),COALESCE(is_suspended,FALSE) FROM users WHERE id=%s",
+                """SELECT id, username, email, is_verified,
+                          COALESCE(credits,-1), COALESCE(is_admin,FALSE), COALESCE(is_suspended,FALSE),
+                          COALESCE(is_guest,FALSE), guest_expires_at
+                   FROM users WHERE id=%s""",
                 (int(uid),),
             )
             r = cur.fetchone()
             if not r:
                 return jsonify({"error": "Not found"}), 404
+            # Expired guest → delete and report gone
+            if r[7] and r[8] and r[8] < datetime.utcnow():
+                cur.execute("DELETE FROM users WHERE id=%s AND is_guest=TRUE", (int(uid),))
+                conn.commit()
+                return jsonify({"error": "Guest session expired", "expired": True}), 410
         return jsonify({
             "user": {
                 "id": r[0],
@@ -3438,6 +3637,8 @@ def get_me():
                 "credits": r[4] if r[4] is not None else -1,
                 "is_admin": bool(r[5]),
                 "is_suspended": bool(r[6]),
+                "is_guest": bool(r[7]),
+                "guest_expires_at": r[8].isoformat() + "Z" if r[8] else None,
             }
         }), 200
     finally:
