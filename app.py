@@ -1147,7 +1147,7 @@ def build_toc():
             cur.execute("SELECT toc_code,toc_text FROM paper_tocs WHERE user_id=%s AND prompt_code=%s",(int(uid),code)); existing=cur.fetchone()
         if existing: return jsonify({"message":"Retrieved the saved table of contents.","toc_code":existing[0],"toc":existing[1],"updated":True}),200
         _,title,config,prompt_text=row
-        prompt=("Create a complete academic TABLE OF CONTENTS for ONE coherent research project that will be written to university textbook standard. The approved topic is fixed and must govern every chapter; do not split the document into unrelated topics. Include exactly the requested number of chapters, numbered sequentially from Chapter 1 to Chapter N. Each chapter must have a meaningful, topic-specific title and well-organized numbered subsections (1.1, 1.2, 2.1...) that support progressive explanation, analysis and critical discussion. Do not treat subsections as separate chapters. After the final chapter, include a standalone heading exactly 'Conclusion', then Recommendations if appropriate, References, and Appendices if relevant. Conclusion is separate end matter, never numbered as the final chapter's subsection. Include relevant preliminary pages in conventional order. One entry per line; no page numbers; no duplicate headings. Do not write the paper.\n\n"
+        prompt=("Create a complete academic TABLE OF CONTENTS for ONE coherent undergraduate research project with a clear, topic-specific structure. The approved topic is fixed and must govern every chapter; do not split the document into unrelated topics. Include exactly the requested number of chapters, numbered sequentially from Chapter 1 to Chapter N. Each chapter must have a meaningful, topic-specific title and well-organized numbered subsections (1.1, 1.2, 2.1...) that support progressive explanation, analysis and critical discussion. Do not treat subsections as separate chapters. After the final chapter, include a standalone heading exactly 'Conclusion', then Recommendations if appropriate, References, and Appendices if relevant. Conclusion is separate end matter, never numbered as the final chapter's subsection. Include relevant preliminary pages in conventional order. One entry per line; no page numbers; no duplicate headings. Do not write the paper.\n\n"
                 f"SAVED PROJECT TOPIC (LOCKED): {title}\nEXACT CHAPTER COUNT: {config.get('chapters',5)}\nSaved instructions:\n{prompt_text}")
         toc_text=normalize_server_text(generate_with_groq(prompt))
         toc_text=_normalize_separate_end_matter_toc(toc_text)
@@ -1517,10 +1517,11 @@ def pull_next():
                         "The preserved image object owns its label and caption. Do not reproduce either as a heading or standalone caption line; refer to the figure naturally in prose only.\n"
                     )
                 prompt=(
-                    "DOCUMENT QUALITY CONTRACT (mandatory): Output only formal section text. "
-                    "No AI voice. No repetition of any kind. Sequential list numbering (1, 2, 3...). "
-                    "Plain readable equations only (never LaTeX). Headings as ## / ### with TOC numbers. "
-                    "Bold key terms with **...**. Write like a professional Word document for academic submission.\n\n"
+                    "DOCUMENT QUALITY CONTRACT (mandatory): Output only the requested section body. Keep exact saved headings and sequential list numbering. "
+                    "Use plain readable equations, never LaTeX. Bold key terms on first use.\n\n"
+                    "UNDERGRADUATE VOICE: Use clear, natural undergraduate academic language rather than textbook or encyclopedia prose. "
+                    "Vary sentence length and paragraph structure; prefer direct wording over inflated phrases. Avoid repeating explanations or forcing every subsection into the same pattern. "
+                    "Use selective background and practical examples where relevant. Do not invent experiences, data, sources, quotations, or findings.\n\n"
                     f"Regenerate ONLY this existing section titled {title}. Do not repeat other chapters or preliminary pages. "
                     f"LOCKED RESEARCH TOPIC: {resend_topic}. Keep every part of this section directly relevant to this one topic; do not change subjects or drift into another project. "
                     f"Prior generated context for continuity (do not copy):\n{resend_context}\n\n"
@@ -1608,10 +1609,13 @@ def pull_next():
             "UNDERGRADUATE VOICE: Write naturally and clearly, as a capable undergraduate explaining what they have learned. "
             "Do not sound like an encyclopedia, textbook, or corporate report. Vary sentence length and paragraph structure; prefer direct wording over inflated phrases. "
             "Do not force a definition-formula-example-limitations sequence into every subsection. Do not repeat explanations or add a limitations paragraph automatically. "
-            "Use selective historical details and practical examples. For biomechanics and other application chapters, explain the practical meaning in a student-level way rather than listing facts. "
+            "Use selective historical details and practical examples. For application-focused chapters, explain practical meaning in a student-level way rather than listing facts. "
             "Do not invent first-person reflections, personal experience, experiments, data, sources, or opinions. Never add deliberate mistakes.\n\n"
             "ACADEMIC STANDARD: Explain the required concepts accurately and with enough depth for the allocated page target. Use relevant theory, examples, analysis, and credible supplied evidence where appropriate. "
             "Never invent research findings or references.\n\n"
+            "UNIVERSITY TEXTBOOK STANDARD: Explain concepts thoroughly. Define terms accurately. Provide background, theories, components, applications, limitations and critical analysis where relevant. "
+            "Connect ideas progressively. Use examples and evidence. Adapt to the discipline. Avoid shallow or repetitive writing, empty phrases, and artificial padding. "
+            "Never invent research findings or data. Generate original explanations.\n\n"
             f"Write ONLY the next section titled exactly: {title}. Do not write any other chapter or repeat content already generated. "
             f"LOCKED RESEARCH TOPIC: {project_topic}. Every paragraph, example, method, finding, and recommendation must directly serve this exact topic. "
             "Do not change the research subject, introduce a second project, or drift into an adjacent topic. Use prior chapter context to maintain continuity, but do not repeat its wording. "
@@ -2371,7 +2375,7 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
     if not _groq_clients:
         raise RuntimeError("GROQ_API_KEY missing - get free key at console.groq.com")
 
-    # Global style contract applies to new sections, regenerated sections and preliminary pages.
+    # Shared voice and integrity contract for normal generation, retries, and targeted regeneration.
     system_prompt = (
         "You are Tempaper, an academic writing assistant helping produce clear undergraduate term papers. "
         "Maintain university-level accuracy and sufficient depth, but write in a natural, readable undergraduate "
@@ -2390,17 +2394,22 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
         "Use plain readable equations, sequential list numbering, bold key terms on first use, and exact figure labels."
     )
     if system_override:
-        system_prompt = str(system_override)
+        # Keep task-specific constraints (for example, JSON-only editing) while appending the shared integrity rules.
+        system_prompt = str(system_override) + "\n\n" + system_prompt
+
     global_voice_rules = (
-        "GLOBAL UNDERGRADUATE VOICE RULES (apply even during retries and section regeneration): "
+        "GLOBAL UNDERGRADUATE VOICE AND ACADEMIC INTEGRITY RULES (apply to every request, including retries and regeneration): "
         "Use clear, natural undergraduate academic language, not textbook/encyclopedia prose. "
         "Vary sentence length and paragraph structure; prefer direct wording over inflated phrases. "
         "Do not force every subsection into a definition-formula-example-limitations pattern. "
         "Avoid repeated explanations and automatic limitations paragraphs. Use selective history and practical examples. "
-        "For biomechanics and application topics, explain practical meaning in a student-level way. "
+        "For application-focused topics, explain practical meaning in a student-level way. "
         "Keep dedication, declaration and acknowledgements brief and plain. "
-        "Never invent first-person experiences, reflections, experiments, data, sources, quotations or opinions; "
-        "do not add deliberate mistakes. Preserve accuracy, required depth, TOC order and citation integrity.\n\n"
+        "Never invent first-person experiences, reflections, experiments, fieldwork, data, sources, quotations or opinions; "
+        "do not add deliberate mistakes. Preserve accuracy, required depth, TOC order and citation integrity. "
+        "A conclusion must directly answer the paper's stated objectives and synthesize its actual chapters. "
+        "Recommendations must be specific to the locked research topic and follow from the discussion; never substitute advice about research databases, writing tools, or unrelated subjects. "
+        "Do not claim that interviews, surveys, observations, experiments or statistical results occurred unless they are documented in supplied research material.\n\n"
     )
     combined_body = f"{context_text}\n\n{prompt}" if context_text else str(prompt or "")
     final_prompt = _bound_groq_prompt(global_voice_rules + combined_body)
@@ -2426,8 +2435,8 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
         continuation_prompt = (
             "Continue the academic section directly from where the text below ends. "
             "Do not repeat its last paragraph, heading or earlier material. Maintain the same "
-            "depth, academic tone, numbering and topic. Complete unfinished explanations and "
-            "continue the remaining required subsections. Return only the continuation.\n\n"
+            "natural undergraduate voice, accuracy, depth, numbering and topic. Complete unfinished explanations and "
+            "continue the remaining required subsections. Do not invent evidence, experiences or citations. Return only the continuation.\n\n"
             "END OF GENERATED SECTION:\n" + generated[-1800:]
         )
         continuation = _groq_chat_create(
