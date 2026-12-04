@@ -1097,7 +1097,7 @@ Simple lists use plain 1, 2, 3 numbering, not bold. Nested lists use bold A. and
 COVER PAGE: include the topic in a prominent centered bold heading and all available metadata below. For every missing item, print a clear blank line such as ____________________, never invent personal/institution/course details.
 PRELIMINARY PAGES: arrange each page heading centered and bold; body paragraphs justified. Use conventional academic order where appropriate: cover/title page, certification/approval, declaration, dedication, acknowledgements, abstract, table of contents, list of tables/figures/abbreviations if relevant. Cover page has no visible page number; preliminary pages use lower-case Roman numerals; main chapters use Arabic numerals. Keep preliminary headings centered and bold, and body paragraphs justified.
 TABLE OF CONTENTS: include preliminary items, every chapter and its subheadings, conclusion/recommendations, references and appendices when relevant. Do not invent page numbers in generated prose. The app will recalculate TOC page numbers from the current rendered/paginated document after each Pull Next or edit/regeneration; preserve TOC entry wording and update matching page values rather than creating a new TOC code.
-ACADEMIC QUALITY: Produce university textbook-level depth. Formal clear language, meaningful transitions, topic-specific discussion with thorough explanations, critical analysis, relevant theories and examples, credible sources and consistent citations. Do not fabricate sources, quotations, data, research findings, or claims. Avoid repetition, shallow writing and padding. Each next pull must follow this full rule set plus the saved TOC and current chapter's role.
+ACADEMIC QUALITY: Maintain accurate university-level content and enough depth for the requested page target, but use a natural undergraduate academic voice. Explain the topic clearly without sounding like an encyclopedia or textbook. Vary sentence length and paragraph structure; use straightforward transitions. Choose a structure that fits each subsection instead of repeating a fixed definition-formula-example-limitations pattern. Avoid re-explaining the same point and do not add a limitations paragraph unless it is useful. Use selective historical background and practical examples. Never invent personal experiences, experiments, sources, quotations, data, findings, or claims. Keep dedication, declaration, and acknowledgements brief and plain. Each next pull must follow these rules, the saved TOC, and the current chapter's role.
 
 DOCUMENT QUALITY (ALWAYS):
 Write like a professional Word term-paper, not a chatbot.
@@ -1109,7 +1109,7 @@ Write like a professional Word term-paper, not a chatbot.
 - Equations as plain readable lines (K = 1/2 m v^2). Never LaTeX (frac, text, math delimiters, etc.).
 - Figure references once, natural: "As shown in Fig. 2.1, …" — never "Fig. 2.1 Fig. 2.1".
 - No invented citations, HTML, or code fences.'''
-    prompt_text=(f"Term-paper topic: {title}\nTarget main-body length: {config['pages']} A4 pages from Chapter One through the final chapter; preliminary pages and references are additional.\nRequired chapters: {config['chapters']}.\n"
+    prompt_text=(f"Term-paper topic: {title}\nWriting voice: natural undergraduate academic style; clear, direct, varied, accurate, and not textbook-like. Do not invent personal experiences.\nTarget main-body length: {config['pages']} A4 pages from Chapter One through the final chapter; preliminary pages and references are additional.\nRequired chapters: {config['chapters']}.\n"
         f"Cover-page details (leave a blank line for any missing value):\n{cover_lines}\n"
         f"Body font: {config['body_font_size']} pt; Heading 1: {config['heading1_size']} pt ({'bold' if config.get('heading1_bold',True) else 'regular'}); "
         f"Heading 2: {config['heading2_size']} pt ({'bold' if config.get('heading2_bold',True) else 'regular'}); "
@@ -1194,7 +1194,7 @@ def paper_start():
             cur.execute("UPDATE paper_tocs SET toc_text=%s,sections_json=%s::jsonb,updated_at=CURRENT_TIMESTAMP WHERE user_id=%s AND toc_code=%s",
                         (toc_text, json.dumps(sections), int(uid), tc))
         research,sources=search_tavily(prompt_text)
-        prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE: center the full topic in bold; include institution, faculty, department, course title/code, student name, registration number, lecturer/supervisor, academic session, and submission date. For each missing value, leave a visible blank line (____________________); do not invent details. Each preliminary-page heading must be centered and bold; body paragraphs must be justified. Put the cover first with no visible page number; use lower-case Roman numeral pagination for following preliminary pages. Write professional, clear academic language for abstract, acknowledgements etc. Do not include TOC entries or fabricated page numbers.\n\n"
+        prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE: center the full topic in bold; include institution, faculty, department, course title/code, student name, registration number, lecturer/supervisor, academic session, and submission date. For each missing value, leave a visible blank line (____________________); do not invent details. Each preliminary-page heading must be centered and bold; body paragraphs must be justified. Put the cover first with no visible page number; use lower-case Roman numeral pagination for following preliminary pages. Use clear, plain undergraduate-level language for the abstract and other preliminary material. Keep dedication, declaration, and acknowledgements brief and sincere, without flowery wording. Do not invent personal experiences, names, or signatures. Do not include TOC entries or fabricated page numbers.\n\n"
                 f"SAVED PROMPT:\n{prompt_text}\n\nResearch notes:\n{research}\n\nWrite the preliminary material only.")
         prelim=remove_duplicate_sections(generate_with_groq(prompt))
         with conn.cursor() as cur:
@@ -1603,13 +1603,15 @@ def pull_next():
         page_budget = None if re.match(r"^(conclusion|recommendations?|references?|bibliography|appendices?)$", title.strip(), re.I) else _chapter_page_budget(config, title, sections)
         budget_note = (f"THIS CHAPTER'S SHARE OF THE MAIN-BODY PAGE TARGET: approximately {page_budget['pages']} A4 pages and about {page_budget['words']} words. This is chapter {page_budget['chapter_index']} of {page_budget['chapter_count']}; across all chapters, aim for {page_budget['total_pages']} A4 pages total from Chapter One to the final chapter. Cover and preliminary pages, references, and appendices are additional and do not count toward that total. Aim for roughly 280–320 words per rendered body page; use the supplied word target as a guide, not filler.\n" if page_budget else "This is supplementary material and does not count toward the requested main-body page total.\n")
         prompt=(
-            "DOCUMENT QUALITY CONTRACT (mandatory): Output only formal section text. "
-            "No AI voice. No repetition of any kind. Sequential list numbering (1, 2, 3...). "
-            "Plain readable equations only (never LaTeX). Headings as ## / ### with TOC numbers. "
-            "Bold key terms with **...**. Write like a professional Word document for academic submission.\n\n"
-            "UNIVERSITY TEXTBOOK STANDARD: Explain concepts thoroughly. Define terms accurately. Provide background, theories, components, applications, limitations and critical analysis where relevant. "
-            "Connect ideas progressively. Use examples and evidence. Adapt to the discipline. Avoid shallow or repetitive writing, empty phrases, and artificial padding. "
-            "Never invent research findings or data. Generate original explanations.\n\n"
+            "DOCUMENT QUALITY CONTRACT (mandatory): Output only the requested section body. Keep exact saved headings and sequential list numbering. "
+            "Use plain readable equations, never LaTeX. Bold key terms on first use.\n\n"
+            "UNDERGRADUATE VOICE: Write naturally and clearly, as a capable undergraduate explaining what they have learned. "
+            "Do not sound like an encyclopedia, textbook, or corporate report. Vary sentence length and paragraph structure; prefer direct wording over inflated phrases. "
+            "Do not force a definition-formula-example-limitations sequence into every subsection. Do not repeat explanations or add a limitations paragraph automatically. "
+            "Use selective historical details and practical examples. For biomechanics and other application chapters, explain the practical meaning in a student-level way rather than listing facts. "
+            "Do not invent first-person reflections, personal experience, experiments, data, sources, or opinions. Never add deliberate mistakes.\n\n"
+            "ACADEMIC STANDARD: Explain the required concepts accurately and with enough depth for the allocated page target. Use relevant theory, examples, analysis, and credible supplied evidence where appropriate. "
+            "Never invent research findings or references.\n\n"
             f"Write ONLY the next section titled exactly: {title}. Do not write any other chapter or repeat content already generated. "
             f"LOCKED RESEARCH TOPIC: {project_topic}. Every paragraph, example, method, finding, and recommendation must directly serve this exact topic. "
             "Do not change the research subject, introduce a second project, or drift into an adjacent topic. Use prior chapter context to maintain continuity, but do not repeat its wording. "
@@ -2369,26 +2371,39 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
     if not _groq_clients:
         raise RuntimeError("GROQ_API_KEY missing - get free key at console.groq.com")
 
-    # Retain the academic quality rules in a shorter system message on every request.
+    # Global style contract applies to new sections, regenerated sections and preliminary pages.
     system_prompt = (
-        "You are Tempaper, an expert academic term-paper and textbook chapter writer. "
-        "Produce substantial, well-developed university-level writing, not short summaries. "
-        "Explain concepts in depth; define technical terms; develop relevant theories, principles, "
-        "applications, examples, limitations and critical analysis. Adapt depth to the discipline "
-        "and the stated page/word target. Develop every required TOC subsection in order. "
-        "Use coherent paragraphs, logical transitions and precise academic language. Avoid padding, "
-        "repetition and generic filler. Return only the requested section body with exact saved "
-        "heading numbering. Use plain readable equations, never LaTeX. Number lists sequentially. "
-        "Bold key terms on first use. Refer to supplied figures by exact labels. Never invent sources, "
-        "citations, authors, dates, statistics, DOIs, findings or data. Distinguish published evidence, "
-        "proposed methods, supplied data and hypothetical examples. Do not add unrelated chapters, "
-        "a new TOC, HTML, code fences or chatbot prefaces. Preserve academic depth and write enough "
-        "detail to meet the chapter's stated length target without artificial padding."
+        "You are Tempaper, an academic writing assistant helping produce clear undergraduate term papers. "
+        "Maintain university-level accuracy and sufficient depth, but write in a natural, readable undergraduate "
+        "academic voice rather than a textbook, encyclopedia, corporate report, or polished template. "
+        "Vary sentence length and paragraph structure. Prefer direct wording and simple transitions over inflated "
+        "phrases. Do not force every subsection into a definition-formula-example-limitations pattern. "
+        "Avoid repeated explanations and do not append a limitations paragraph unless it is genuinely relevant. "
+        "Use selective historical context and practical, topic-specific examples. In application-focused topics, "
+        "explain what the ideas mean in practice instead of listing facts encyclopedically. "
+        "Do not invent first-person experiences, reflections, experiments, opinions, fieldwork, data, sources, "
+        "quotations, or personal involvement. Do not deliberately add errors or awkward wording. "
+        "Keep dedication, declaration and acknowledgements simple and brief. "
+        "Follow the saved TOC order, exact headings, page target, formatting and citation requirements. "
+        "Never fabricate authors, dates, statistics, DOIs, findings or references. Return only the requested "
+        "document content, without chatbot prefaces, HTML or code fences. "
+        "Use plain readable equations, sequential list numbering, bold key terms on first use, and exact figure labels."
     )
     if system_override:
         system_prompt = str(system_override)
-    combined = f"{context_text}\n\n{prompt}" if context_text else str(prompt or "")
-    final_prompt = _bound_groq_prompt(combined)
+    global_voice_rules = (
+        "GLOBAL UNDERGRADUATE VOICE RULES (apply even during retries and section regeneration): "
+        "Use clear, natural undergraduate academic language, not textbook/encyclopedia prose. "
+        "Vary sentence length and paragraph structure; prefer direct wording over inflated phrases. "
+        "Do not force every subsection into a definition-formula-example-limitations pattern. "
+        "Avoid repeated explanations and automatic limitations paragraphs. Use selective history and practical examples. "
+        "For biomechanics and application topics, explain practical meaning in a student-level way. "
+        "Keep dedication, declaration and acknowledgements brief and plain. "
+        "Never invent first-person experiences, reflections, experiments, data, sources, quotations or opinions; "
+        "do not add deliberate mistakes. Preserve accuracy, required depth, TOC order and citation integrity.\n\n"
+    )
+    combined_body = f"{context_text}\n\n{prompt}" if context_text else str(prompt or "")
+    final_prompt = _bound_groq_prompt(global_voice_rules + combined_body)
 
     response = _groq_chat_create(
         model=GROQ_MODEL,
