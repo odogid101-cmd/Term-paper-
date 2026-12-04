@@ -1195,7 +1195,7 @@ def paper_start():
                         (toc_text, json.dumps(sections), int(uid), tc))
         research,sources=search_tavily(prompt_text)
         prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE: center the full topic in bold; include institution, faculty, department, course title/code, student name, registration number, lecturer/supervisor, academic session, and submission date. For each missing value, leave a visible blank line (____________________); do not invent details. Each preliminary-page heading must be centered and bold; body paragraphs must be justified. Put the cover first with no visible page number; use lower-case Roman numeral pagination for following preliminary pages. Use clear, plain undergraduate-level language for the abstract and other preliminary material. Keep dedication, declaration, and acknowledgements brief and sincere, without flowery wording. Do not invent personal experiences, names, or signatures. Do not include TOC entries or fabricated page numbers.\n\n"
-                f"SAVED PROMPT:\n{prompt_text}\n\nResearch notes:\n{research}\n\nWrite the preliminary material only.")
+                f"SAVED PROMPT:\n{prompt_text}\n\nAPPROVED TABLE OF CONTENTS AND CHAPTER PLAN (use this to keep the abstract and scope aligned with the actual document):\n{toc_text}\n\nResearch notes:\n{research}\n\nWrite the preliminary material only.")
         prelim=remove_duplicate_sections(generate_with_groq(prompt))
         with conn.cursor() as cur:
             cur.execute("INSERT INTO paper_projects (user_id,prompt_code,toc_code,current_index) VALUES (%s,%s,%s,0) RETURNING id",(int(uid),pc,tc)); pid=cur.fetchone()[0]
@@ -1349,11 +1349,12 @@ def pull_next():
             title=row[0]
             resend_topic = str(config.get("topic") or "").strip()
             resend_toc_block = _chapter_toc_block(toc_text, title)
-            prior_limit = 4 if title.strip().lower() in {"conclusion", "references", "bibliography", "works cited"} else 2
             with conn.cursor() as cur:
-                cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s AND order_no>0 AND order_no<%s ORDER BY order_no DESC LIMIT %s", (int(pid), order_no, prior_limit))
+                cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s AND order_no>0 AND order_no<%s ORDER BY order_no", (int(pid), order_no))
                 resend_previous = cur.fetchall()
-            resend_context = "\n\n".join(f"PREVIOUS SECTION: {r[0]}\n{_chapter_continuity_summary(r[1], 650)}" for r in reversed(resend_previous))
+            resend_context = _build_document_continuity_context(
+                resend_previous, title, max_chars=7600 if re.search(r"conclusion|recommendations?", title, re.I) else 5600
+            )
             # Prefer client-sent content (includes figures the user just placed)
             incoming = str(data.get("content") or "").strip()
             source_content = incoming if incoming else (row[1] or "")
@@ -1590,15 +1591,19 @@ def pull_next():
             chapter_role = "closing chapter"
         else:
             chapter_role = "middle chapter"
-        # Give the model concrete continuity context from already-saved chapters.
-        prior_limit = 4 if title.strip().lower() in {"conclusion", "references", "bibliography", "works cited"} else 2
+        # Build continuity from the complete generated work, not just the last two sections.
+        # This is especially important for conclusions and recommendations, which must reflect
+        # every chapter the user actually requested and generated.
         with conn.cursor() as cur:
-            cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s AND order_no>0 AND order_no<%s ORDER BY order_no DESC LIMIT %s", (int(pid), next_index, prior_limit))
+            cur.execute(
+                "SELECT section_title,content_text FROM paper_sections "
+                "WHERE project_id=%s AND order_no>0 AND order_no<%s ORDER BY order_no",
+                (int(pid), next_index),
+            )
             previous_rows = cur.fetchall()
-        context_limit = 650 if prior_limit > 2 else 900
-        previous_context = "\n\n".join(
-            f"PREVIOUS SECTION: {r[0]}\n{_chapter_continuity_summary(r[1], context_limit)}" for r in reversed(previous_rows)
-        ) or "No earlier chapter has been generated yet."
+        previous_context = _build_document_continuity_context(
+            previous_rows, title, max_chars=7600 if re.search(r"conclusion|recommendations?", title, re.I) else 5600
+        )
         project_topic = str(config.get("topic") or "").strip()
         chapter_toc_text = _chapter_toc_block(toc_text, title)
         page_budget = None if re.match(r"^(conclusion|recommendations?|references?|bibliography|appendices?)$", title.strip(), re.I) else _chapter_page_budget(config, title, sections)
@@ -1606,10 +1611,13 @@ def pull_next():
         prompt=(
             "DOCUMENT QUALITY CONTRACT (mandatory): Output only the requested section body. Keep exact saved headings and sequential list numbering. "
             "Use plain readable equations, never LaTeX. Bold key terms on first use.\n\n"
-            "UNDERGRADUATE VOICE: Write naturally and clearly, as a capable undergraduate explaining what they have learned. "
-            "Do not sound like an encyclopedia, textbook, or corporate report. Vary sentence length and paragraph structure; prefer direct wording over inflated phrases. "
-            "Do not force a definition-formula-example-limitations sequence into every subsection. Do not repeat explanations or add a limitations paragraph automatically. "
-            "Use selective historical details and practical examples. For application-focused chapters, explain practical meaning in a student-level way rather than listing facts. "
+            "UNDERGRADUATE VOICE: Write in clear, natural Nigerian university-level academic English. Keep the language straightforward, mature and readable, not childish or overly formal. "
+            "Explain ideas as a knowledgeable student would: define important terms, make the point, explain why it matters, and connect it to the topic. "
+            "Vary sentence openings, sentence length and paragraph size naturally. Mix concise statements with fuller explanations where needed. "
+            "Avoid inflated expressions, unnecessary jargon, repeated signposting, generic introductions, mechanical topic sentences, and stock phrases such as 'in the contemporary landscape' or 'it is worth noting'. "
+            "Do not make every paragraph follow the same pattern or force a definition-formula-example-limitations sequence into every subsection. "
+            "Use transitions that show the actual relationship between ideas; do not insert transition words just to sound academic. "
+            "Use selective historical details and practical, topic-specific examples. For application-focused chapters, explain practical meaning rather than listing facts. "
             "Do not invent first-person reflections, personal experience, experiments, data, sources, or opinions. Never add deliberate mistakes.\n\n"
             "ACADEMIC STANDARD: Explain the required concepts accurately and with enough depth for the allocated page target. Use relevant theory, examples, analysis, and credible supplied evidence where appropriate. "
             "Never invent research findings or references.\n\n"
@@ -1629,6 +1637,13 @@ def pull_next():
             "Keep the chapter substantive and informative; do not pad with repetition. Use academic tone, critical reasoning and credible citations from provided research notes. Do not add a new TOC or fabricate page numbers or sources.\n\n"
             f"Original saved instructions (mandatory on every pull):\n{prompt_text}\n\nAuthoritative TOC block for THIS section only:\n{chapter_toc_text}\n\nSection {next_index} of {len(sections)}. Write this section only."
         )
+        if re.search(r"^(conclusion|recommendations?)$", title.strip(), re.I):
+            prompt += (
+                "\n\nWHOLE-PAPER SYNTHESIS REQUIREMENT: This is a separate end section for the complete paper. "
+                "Use the cumulative continuity map and the original saved research objectives/questions. First identify the actual issues and findings established in the generated chapters; then explain how they answer each objective. "
+                "Do not describe a chapter that is absent from the saved TOC or continuity map. Do not introduce new theories, examples, methods, statistics or findings at this stage. "
+                "The conclusion must close the exact topic and reflect the real chapter count, order and content. Recommendations, if requested, must follow directly from issues discussed in those chapters and be practical for the study's subject.\n"
+            )
         if re.match(r"^(references?|bibliography|works cited)$", title.strip(), re.I):
             prompt += ("\n\nREFERENCE INTEGRITY RULE: Build the reference list from the verifiable research notes and source URLs supplied with this request, plus sources explicitly cited in the saved chapters. "
                        "Do not invent authors, publication titles, journal names, dates, volume/issue numbers, page ranges, DOIs, or URLs. Use the requested citation style where specified. "
@@ -2378,10 +2393,10 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
     # Shared voice and integrity contract for normal generation, retries, and targeted regeneration.
     system_prompt = (
         "You are Tempaper, an academic writing assistant helping produce clear undergraduate term papers. "
-        "Maintain university-level accuracy and sufficient depth, but write in a natural, readable undergraduate "
-        "academic voice rather than a textbook, encyclopedia, corporate report, or polished template. "
-        "Vary sentence length and paragraph structure. Prefer direct wording and simple transitions over inflated "
-        "phrases. Do not force every subsection into a definition-formula-example-limitations pattern. "
+        "Maintain university-level accuracy and sufficient depth, but write in clear, natural Nigerian undergraduate academic English. "
+        "Keep the prose readable and mature without sounding like a textbook, encyclopedia, corporate report, or polished template. "
+        "Vary sentence openings, sentence length, paragraph size and explanation style naturally. Prefer direct wording and meaningful transitions over inflated phrases. "
+        "Avoid stock academic filler, repetitive paragraph patterns, generic opening claims, and unnecessary jargon. Do not force every subsection into a definition-formula-example-limitations pattern. "
         "Avoid repeated explanations and do not append a limitations paragraph unless it is genuinely relevant. "
         "Use selective historical context and practical, topic-specific examples. In application-focused topics, "
         "explain what the ideas mean in practice instead of listing facts encyclopedically. "
@@ -2399,8 +2414,9 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
 
     global_voice_rules = (
         "GLOBAL UNDERGRADUATE VOICE AND ACADEMIC INTEGRITY RULES (apply to every request, including retries and regeneration): "
-        "Use clear, natural undergraduate academic language, not textbook/encyclopedia prose. "
-        "Vary sentence length and paragraph structure; prefer direct wording over inflated phrases. "
+        "Use clear, natural Nigerian undergraduate academic English, not textbook/encyclopedia prose. "
+        "Vary sentence openings, sentence length, paragraph size and explanation style naturally; prefer direct wording over inflated phrases. "
+        "Avoid generic academic filler, stock transitions, unnecessary jargon and repeated paragraph templates. "
         "Do not force every subsection into a definition-formula-example-limitations pattern. "
         "Avoid repeated explanations and automatic limitations paragraphs. Use selective history and practical examples. "
         "For application-focused topics, explain practical meaning in a student-level way. "
@@ -2622,6 +2638,36 @@ def remove_duplicate_sections(text: str, similarity_threshold: float = 0.92) -> 
 
     out = "\n\n".join(cleaned_blocks).strip()
     return out if out else normalized
+
+
+def _build_document_continuity_context(section_rows, next_title, max_chars=5600):
+    """Create a compact, cumulative map of the paper's actual generated content."""
+    if not section_rows:
+        return "No earlier section has been generated yet. Follow the locked topic and approved TOC."
+
+    is_synthesis = bool(re.search(r"conclusion|recommendations?", str(next_title or ""), re.I))
+    per_section = 1250 if is_synthesis else 850
+    blocks = []
+    for section_title, section_content in section_rows:
+        summary = _chapter_continuity_summary(section_content, per_section)
+        if summary:
+            blocks.append(f"GENERATED SECTION: {section_title}\n{summary}")
+
+    joined = "\n\n".join(blocks)
+    if len(joined) > max_chars:
+        # Keep the earliest section and the most recent sections: the opening establishes
+        # scope, while later chapters contain the analysis that a conclusion must synthesize.
+        first = blocks[0]
+        remaining = "\n\n".join(blocks[1:])
+        allowance = max(500, max_chars - len(first) - 80)
+        remaining = remaining[-allowance:]
+        joined = first + "\n\n[Earlier middle-section notes may be shortened.]\n\n" + remaining
+    return (
+        "CUMULATIVE DOCUMENT CONTINUITY MAP — these are summaries of sections already generated and saved. "
+        "Treat them as the paper's established scope, arguments and evidence. Do not introduce a new subject, "
+        "claim that an ungenerated chapter exists, or contradict these sections. Build the next section from this map.\n\n"
+        + joined
+    )[:max_chars + 650]
 
 
 def _chapter_continuity_summary(text, max_chars=900):
