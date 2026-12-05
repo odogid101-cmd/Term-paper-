@@ -1088,9 +1088,7 @@ def prompt_builder():
     cover_lines = "\n".join(f"- {label}: {config[field] if config[field] else '[Leave a blank line for the student to fill in]'}" for field, label in cover_fields.items())
     automatic_rules = '''AUTOMATIC TEMPAPER STRUCTURE RULES — ALWAYS APPLY TO THIS PAPER AND EVERY NEXT PULL:
 PAGE-COUNT RULE (IMPORTANT): The requested page count in the prompt builder applies ONLY to the main body, starting at Chapter One and ending at the final chapter. Do NOT count the cover page, certification/approval, declaration, dedication, acknowledgements, abstract, table of contents, lists of tables/figures, references/bibliography, or appendices toward this requested number. Those pages are additional. Across all chapters combined, aim for the requested number of rendered A4 pages. Each chapter prompt will provide its own proportional page and word target; follow that target rather than applying a fixed minimum or an oversized page target to every chapter. As a rough drafting guide, aim for about 280–320 words per body page, adjusted naturally for headings, lists, tables, equations, and topic complexity. Do not claim an exact page count in the prose.
-CHAPTER 1 (opening/introduction/background): use the allocated page target; usually 2–3 numbered subheadings and one simple numbered list for objectives/questions; no nested A/B list unless genuinely required.
-MIDDLE CHAPTERS: allocate depth according to each chapter's supplied target. A literature/conceptual review can receive a larger share than other chapters when the budget allows. Rotate heading and list structures naturally; do not force irrelevant lists or exceed the total requested main-body page budget.
-FINAL NUMBERED CHAPTER: follow its allocated page target and cover the final chapter-specific analysis/findings required by its TOC. Do NOT place a standalone Conclusion or Recommendations inside this chapter. The document-level Conclusion is a separate heading generated immediately after the final numbered chapter; Recommendations, when required, follow that separate Conclusion. Do not force the final chapter to exceed its allocated share.
+CHAPTER ROLE AND PROGRESSION: do not assume that every paper follows the same chapter pattern. Follow the topic-specific generation strategy created for this paper. Assign each numbered chapter the distinct purpose stated in that strategy and its approved TOC. Arrange the subject in a sensible learning sequence: introduce the subject, explain its relevant terms and classifications, develop the important principles or formulas where they exist, and cover analysis, applications or problem-solving where they belong. These are possible stages, not compulsory chapter labels; combine them intelligently when the user requests only two or three chapters, and separate them when more chapters are available. The last numbered chapter must perform the role assigned by the strategy; it is not automatically a conclusion. Keep the standalone document-level Conclusion after the final numbered chapter, and Recommendations after it when appropriate.
 SUBHEADING STYLE AND COMPLETENESS: use bold numbered subheadings (e.g. 2.1, 2.2) exactly as listed in the saved TOC and in the same order. Each explanatory subheading must contain a developed, topic-specific explanation (normally at least 5–7 substantial displayed lines or equivalent detail, but do not pad with repetition). Classify each subsection by what the topic requires: explanation, list, example, comparison, procedure, calculation/solution, or a combination. Do not force long prose into a subsection whose correct answer is a concise calculation or direct result.
 LIST EXPLANATION RULE: when the prose introduces a list as types, factors, causes, reasons, characteristics, elements, functions, advantages/disadvantages, stages, methods, or similar items that require discussion, explain EACH list item after naming it. A label-only list is incomplete when the context requires explanation. Each item should normally include a clear sentence explaining what it means, why it matters, or how it applies, plus an example when useful. Keep list items under the correct parent subheading; never let list items become accidental numbered headings. Not every list needs expanded explanations: contents pages, objectives, short factual answers, and simple enumerations may remain concise when academically appropriate. Finish the current subheading completely before starting the next one.
 Simple lists use plain 1, 2, 3 numbering, not bold. Nested lists use bold A. and B. labels with explanations only where a parent point has distinct types; at most one nested A/B list in any chapter. Do not add lists merely to satisfy a count if they make the discussion unnatural; preserve the closest applicable pattern and academic relevance.
@@ -1135,6 +1133,74 @@ Write like a professional Word term-paper, not a chatbot.
         if conn: release_db(conn)
 
 
+def _create_generation_strategy(topic, chapter_count, saved_instructions="", existing_toc=""):
+    """Create a topic-specific teaching progression before the TOC or paper is generated."""
+    chapter_count = max(1, min(12, int(chapter_count or 5)))
+    existing_note = (
+        "\nEXISTING APPROVED TABLE OF CONTENTS (preserve its chapter/subsection direction):\n" + str(existing_toc)
+        if existing_toc else ""
+    )
+    prompt = (
+        "Before writing any part of this term paper, act as an experienced university lecturer and create a "
+        "clear, topic-specific teaching and writing strategy for the complete document. This is a planning task, "
+        "not the paper itself and not the table of contents.\n\n"
+        f"LOCKED TOPIC: {topic}\nEXACT NUMBER OF CHAPTERS: {chapter_count}\n"
+        f"STUDENT'S SAVED INSTRUCTIONS: {saved_instructions[:5000]}\n{existing_note}\n\n"
+        "PLAN THE WHOLE PAPER AS ONE CONNECTED LEARNING JOURNEY. Start by identifying what a student must "
+        "understand first, the important terms/concepts/classifications that belong to the subject, which ideas "
+        "need deeper explanation, relevant principles or formulas (only where the subject actually has them), "
+        "how the ideas connect, where applications/examples/calculations/problem-solving belong, and how the "
+        "final chapter should bring the discussion together. Choose the right sequence for THIS topic; do not "
+        "force a generic chapter template or import categories that do not belong to the subject.\n\n"
+        "DISTRIBUTE THE WORK ACROSS THE EXACT CHAPTER COUNT. Every chapter must have a distinct purpose and "
+        "must prepare the reader for the next chapter. Avoid repeating the same definitions or explaining the "
+        "same concept in multiple chapters. When there are many chapters, give the subject enough room to move "
+        "from foundations to concepts, deeper explanation, analysis and application as appropriate. When there "
+        "are only two or three chapters, intelligently combine related stages and cover the essential subject "
+        "matter without pretending there are more chapters. Do not leave important concepts out just because "
+        "the chapter count is small. As an illustration, a suitable five-chapter paper might move from introduction, "
+        "to key terms and classifications, to detailed principles/formulas, to applications and problem-solving, "
+        "and finally to an integrated explanation of what the complete discussion shows. This is an example, not "
+        "a compulsory template; adapt it to the actual subject. In a two-chapter paper, combine these stages into "
+        "two well-organized chapters and cover the essentials without shallow lists. Where suitable, let the final "
+        "numbered chapter develop the student's overall understanding by connecting the concepts, principles and "
+        "applications already discussed. Do not write this as a first-person personal reflection. The final numbered "
+        "chapter is not automatically the document conclusion: give it the most useful remaining academic role for this topic.\n\n"
+        "OUTPUT FORMAT:\n"
+        "OVERALL APPROACH: a short explanation of the order and logic of the paper.\n"
+        "CHAPTER 1 — proposed title / role; key areas to cover; what the reader should understand by the end; "
+        "how it connects to the next chapter where one exists. Repeat for every requested chapter, in order.\n"
+        "CONCLUSION: what the conclusion must bring together from the actual chapters, without adding new topics.\n"
+        "APPENDIX: what supporting material would genuinely help (for example formulas, worked calculations, "
+        "tables, diagrams, or definitions), or state that none is needed.\n"
+        "Keep the plan specific, practical and concise. Do not generate subsection numbering or write the paper. "
+        "Do not claim that formulas, experiments, data or methods exist unless they fit the topic. Return only the strategy."
+    )
+    return normalize_server_text(generate_with_groq(prompt, max_tokens=2200)).strip()
+
+
+def _normalize_saved_prompt_chapter_rules(prompt_text):
+    """Remove legacy fixed chapter-role instructions from prompts saved before this update."""
+    replacement = (
+        "CHAPTER ROLE AND PROGRESSION: do not assume that every paper follows the same chapter pattern. "
+        "Follow the topic-specific generation strategy created for this paper. Assign each numbered chapter "
+        "the distinct purpose stated in that strategy and its approved TOC. Arrange the subject in a sensible "
+        "learning sequence: introduce the subject, explain its relevant terms and classifications, develop the "
+        "important principles or formulas where they exist, and cover analysis, applications or problem-solving "
+        "where they belong. These are possible stages, not compulsory chapter labels; combine them intelligently "
+        "when the user requests only two or three chapters, and separate them when more chapters are available. "
+        "The last numbered chapter must perform the role assigned by the strategy; it is not automatically a "
+        "conclusion. Keep the standalone document-level Conclusion after the final numbered chapter, and "
+        "Recommendations after it when appropriate."
+    )
+    pattern = (
+        r"CHAPTER 1 \(opening/introduction/background\):[^\n]*\n"
+        r"MIDDLE CHAPTERS:[^\n]*\n"
+        r"FINAL NUMBERED CHAPTER:[^\n]*"
+    )
+    return re.sub(pattern, replacement, str(prompt_text or ""), count=1)
+
+
 @app.route("/build-toc", methods=["POST"])
 def build_toc():
     data=request.get_json(silent=True) or {}; uid=str(data.get("user_id","")); code=str(data.get("prompt_code","")).strip().upper()
@@ -1143,27 +1209,57 @@ def build_toc():
     try:
         conn=get_db(); row=_owned_prompt(conn,uid,code)
         if not row: return jsonify({"error":"Prompt code not found in this account."}),404
+        _,title,config,prompt_text=row
+        config = config or {}
+        prompt_text = _normalize_saved_prompt_chapter_rules(prompt_text)
         with conn.cursor() as cur:
             cur.execute("SELECT toc_code,toc_text FROM paper_tocs WHERE user_id=%s AND prompt_code=%s",(int(uid),code)); existing=cur.fetchone()
-        if existing: return jsonify({"message":"Retrieved the saved table of contents.","toc_code":existing[0],"toc":existing[1],"updated":True}),200
-        _,title,config,prompt_text=row
-        prompt=("Create a complete academic TABLE OF CONTENTS for ONE coherent undergraduate research project with a clear, topic-specific structure. The approved topic is fixed and must govern every chapter; do not split the document into unrelated topics. Include exactly the requested number of chapters, numbered sequentially from Chapter 1 to Chapter N. Each chapter must have a meaningful, topic-specific title and well-organized numbered subsections (1.1, 1.2, 2.1...) that support progressive explanation, analysis and critical discussion. Do not treat subsections as separate chapters. After the final chapter, include a standalone heading exactly 'Conclusion', then Recommendations if appropriate, References, and Appendices if relevant. Conclusion is separate end matter, never numbered as the final chapter's subsection. Include relevant preliminary pages in conventional order. One entry per line; no page numbers; no duplicate headings. Do not write the paper.\n\n"
-                f"SAVED PROJECT TOPIC (LOCKED): {title}\nEXACT CHAPTER COUNT: {config.get('chapters',5)}\nSaved instructions:\n{prompt_text}")
+
+        strategy = str(config.get("generation_strategy") or "").strip()
+        if existing:
+            if not strategy:
+                strategy = _create_generation_strategy(title, config.get("chapters",5), prompt_text, existing_toc=existing[1])
+                config["generation_strategy"] = strategy
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE paper_prompts SET config_json=%s::jsonb, prompt_text=%s WHERE user_id=%s AND prompt_code=%s",
+                                (json.dumps(config), prompt_text, int(uid), code))
+                conn.commit()
+            return jsonify({"message":"Retrieved the saved paper strategy and table of contents.","toc_code":existing[0],"toc":existing[1],"strategy":strategy,"prompt_code":code,"updated":True}),200
+
+        strategy = strategy or _create_generation_strategy(title, config.get("chapters",5), prompt_text)
+        config["generation_strategy"] = strategy
+        prompt=(
+            "Create a complete academic TABLE OF CONTENTS for ONE coherent undergraduate term paper. "
+            "Follow the approved topic-specific generation strategy below. The strategy is the master plan: "
+            "chapter titles and subsections must implement its progression, with no unrelated chapters, no "
+            "unnecessary repetition, and no important planned area omitted. Include exactly the requested "
+            "number of chapters, numbered sequentially from Chapter 1 to Chapter N. Each chapter must have "
+            "meaningful, topic-specific subsections in a logical order. The chapter structure must adapt to "
+            "the subject and the selected chapter count; do not force a standard five-chapter template. "
+            "After the final chapter, include a standalone heading exactly 'Conclusion', then Recommendations "
+            "if appropriate, References, and Appendices only if relevant. Conclusion is separate end matter, "
+            "never a subsection of the final chapter. Include relevant preliminary pages in conventional order. "
+            "One entry per line; no page numbers; no duplicate headings. Do not write the paper.\n\n"
+            f"LOCKED TOPIC: {title}\nEXACT CHAPTER COUNT: {config.get('chapters',5)}\n\n"
+            f"APPROVED GENERATION STRATEGY — FOLLOW THIS PLAN:\n{strategy}\n\n"
+            f"SAVED STUDENT INSTRUCTIONS:\n{prompt_text}"
+        )
         toc_text=normalize_server_text(generate_with_groq(prompt))
         toc_text=_normalize_separate_end_matter_toc(toc_text)
         sections=_section_items(toc_text,config); toc_code=_new_short_code(conn,"paper_tocs","toc_code")
         with conn.cursor() as cur:
+            cur.execute("UPDATE paper_prompts SET config_json=%s::jsonb, prompt_text=%s WHERE user_id=%s AND prompt_code=%s",
+                        (json.dumps(config), prompt_text, int(uid), code))
             cur.execute("INSERT INTO paper_tocs (user_id,prompt_code,toc_code,toc_text,sections_json) VALUES (%s,%s,%s,%s,%s::jsonb)",
                         (int(uid),code,toc_code,toc_text,json.dumps(sections)))
         conn.commit()
-        return jsonify({"message":"Table of contents created and saved.","toc_code":toc_code,"toc":toc_text,"sections":sections,"updated":False}),201
+        return jsonify({"message":"Generation strategy and table of contents created and saved.","toc_code":toc_code,"toc":toc_text,"strategy":strategy,"prompt_code":code,"sections":sections,"updated":False}),201
     except Exception as e:
         _safe_rollback(conn)
         logger.exception("TOC creation failed")
-        return jsonify({"error":"Could not create the table of contents.","details":str(e)[:200]}),500
+        return jsonify({"error":"Could not create the generation strategy and table of contents.","details":str(e)[:200]}),500
     finally:
         if conn: release_db(conn)
-
 
 @app.route("/paper-start", methods=["POST"])
 def paper_start():
@@ -1195,7 +1291,7 @@ def paper_start():
                         (toc_text, json.dumps(sections), int(uid), tc))
         research,sources=search_tavily(prompt_text)
         prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE: center the full topic in bold; include institution, faculty, department, course title/code, student name, registration number, lecturer/supervisor, academic session, and submission date. For each missing value, leave a visible blank line (____________________); do not invent details. Each preliminary-page heading must be centered and bold; body paragraphs must be justified. Put the cover first with no visible page number; use lower-case Roman numeral pagination for following preliminary pages. Use clear, plain undergraduate-level language for the abstract and other preliminary material. Keep dedication, declaration, and acknowledgements brief and sincere, without flowery wording. Do not invent personal experiences, names, or signatures. Do not include TOC entries or fabricated page numbers.\n\n"
-                f"SAVED PROMPT:\n{prompt_text}\n\nAPPROVED TABLE OF CONTENTS AND CHAPTER PLAN (use this to keep the abstract and scope aligned with the actual document):\n{toc_text}\n\nResearch notes:\n{research}\n\nWrite the preliminary material only.")
+                f"SAVED PROMPT:\n{prompt_text}\n\nAPPROVED GENERATION STRATEGY:\n{config.get('generation_strategy', '')}\n\nAPPROVED TABLE OF CONTENTS:\n{toc_text}\n\nResearch notes:\n{research}\n\nWrite the preliminary material only. The abstract and scope must describe this planned paper accurately.")
         prelim=remove_duplicate_sections(generate_with_groq(prompt))
         with conn.cursor() as cur:
             cur.execute("INSERT INTO paper_projects (user_id,prompt_code,toc_code,current_index) VALUES (%s,%s,%s,0) RETURNING id",(int(uid),pc,tc)); pid=cur.fetchone()[0]
@@ -1349,11 +1445,18 @@ def pull_next():
             title=row[0]
             resend_topic = str(config.get("topic") or "").strip()
             resend_toc_block = _chapter_toc_block(toc_text, title)
+            if title.strip().lower() in {"conclusion", "conclusions", "recommendations"}:
+                resend_prior_limit = 12
+            elif title.strip().lower() in {"references", "bibliography", "works cited"}:
+                resend_prior_limit = 4
+            else:
+                resend_prior_limit = 2
             with conn.cursor() as cur:
-                cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s AND order_no>0 AND order_no<%s ORDER BY order_no", (int(pid), order_no))
+                cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s AND order_no>0 AND order_no<%s ORDER BY order_no DESC LIMIT %s", (int(pid), order_no, resend_prior_limit))
                 resend_previous = cur.fetchall()
-            resend_context = _build_document_continuity_context(
-                resend_previous, title, max_chars=7600 if re.search(r"conclusion|recommendations?", title, re.I) else 5600
+            resend_context = "\n\n".join(
+                f"PREVIOUS SECTION: {r[0]}\n{_chapter_continuity_summary(r[1], 500 if resend_prior_limit >= 12 else 650)}"
+                for r in reversed(resend_previous)
             )
             # Prefer client-sent content (includes figures the user just placed)
             incoming = str(data.get("content") or "").strip()
@@ -1584,26 +1687,29 @@ def pull_next():
         chapter_titles = [str(x.get("title") or "") for x in sections if _chapter_number(str(x.get("title") or "")) is not None]
         is_last_chapter = bool(chapter_titles and title.strip().lower() == chapter_titles[-1].strip().lower())
         if any(term in title_low for term in ("references", "bibliography", "appendix", "appendices")):
-            chapter_role = "supplementary section"
-        elif re.search(r"chapter\s*(1|i|one)\b|introduction|background", title, re.I):
-            chapter_role = "opening chapter"
-        elif is_last_chapter or re.search(r"conclusion|recommendations?$", title, re.I):
-            chapter_role = "closing chapter"
+            chapter_role = "supplementary material; follow the strategy if relevant"
+        elif re.search(r"conclusion|recommendations?$", title, re.I):
+            chapter_role = "document-level synthesis; do not add new subject matter"
+        elif is_last_chapter:
+            chapter_role = "final numbered chapter; its academic role is defined by the approved strategy, not assumed to be a conclusion"
+        elif _chapter_number(title) == 1:
+            chapter_role = "first numbered chapter; follow the specific purpose assigned in the approved strategy"
         else:
-            chapter_role = "middle chapter"
-        # Build continuity from the complete generated work, not just the last two sections.
-        # This is especially important for conclusions and recommendations, which must reflect
-        # every chapter the user actually requested and generated.
+            chapter_role = "numbered chapter; follow the specific purpose assigned in the approved strategy"
+        # Give the model concrete continuity context from already-saved chapters.
+        if title.strip().lower() in {"conclusion", "conclusions", "recommendations"}:
+            prior_limit = 12
+        elif title.strip().lower() in {"references", "bibliography", "works cited"}:
+            prior_limit = 4
+        else:
+            prior_limit = 2
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT section_title,content_text FROM paper_sections "
-                "WHERE project_id=%s AND order_no>0 AND order_no<%s ORDER BY order_no",
-                (int(pid), next_index),
-            )
+            cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s AND order_no>0 AND order_no<%s ORDER BY order_no DESC LIMIT %s", (int(pid), next_index, prior_limit))
             previous_rows = cur.fetchall()
-        previous_context = _build_document_continuity_context(
-            previous_rows, title, max_chars=7600 if re.search(r"conclusion|recommendations?", title, re.I) else 5600
-        )
+        context_limit = 500 if prior_limit >= 12 else (650 if prior_limit > 2 else 900)
+        previous_context = "\n\n".join(
+            f"PREVIOUS SECTION: {r[0]}\n{_chapter_continuity_summary(r[1], context_limit)}" for r in reversed(previous_rows)
+        ) or "No earlier chapter has been generated yet."
         project_topic = str(config.get("topic") or "").strip()
         chapter_toc_text = _chapter_toc_block(toc_text, title)
         page_budget = None if re.match(r"^(conclusion|recommendations?|references?|bibliography|appendices?)$", title.strip(), re.I) else _chapter_page_budget(config, title, sections)
@@ -1611,24 +1717,24 @@ def pull_next():
         prompt=(
             "DOCUMENT QUALITY CONTRACT (mandatory): Output only the requested section body. Keep exact saved headings and sequential list numbering. "
             "Use plain readable equations, never LaTeX. Bold key terms on first use.\n\n"
-            "UNDERGRADUATE VOICE: Write in clear, natural Nigerian university-level academic English. Keep the language straightforward, mature and readable, not childish or overly formal. "
-            "Explain ideas as a knowledgeable student would: define important terms, make the point, explain why it matters, and connect it to the topic. "
-            "Vary sentence openings, sentence length and paragraph size naturally. Mix concise statements with fuller explanations where needed. "
-            "Avoid inflated expressions, unnecessary jargon, repeated signposting, generic introductions, mechanical topic sentences, and stock phrases such as 'in the contemporary landscape' or 'it is worth noting'. "
-            "Do not make every paragraph follow the same pattern or force a definition-formula-example-limitations sequence into every subsection. "
-            "Use transitions that show the actual relationship between ideas; do not insert transition words just to sound academic. "
-            "Use selective historical details and practical, topic-specific examples. For application-focused chapters, explain practical meaning rather than listing facts. "
+            "UNDERGRADUATE VOICE: Write naturally and clearly, as a capable undergraduate explaining what they have learned. "
+            "Do not sound like an encyclopedia, textbook, or corporate report. Vary sentence length and paragraph structure; prefer direct wording over inflated phrases. "
+            "Do not force a definition-formula-example-limitations sequence into every subsection. Do not repeat explanations or add a limitations paragraph automatically. "
+            "Use selective historical details and practical examples. For application-focused chapters, explain practical meaning in a student-level way rather than listing facts. "
             "Do not invent first-person reflections, personal experience, experiments, data, sources, or opinions. Never add deliberate mistakes.\n\n"
             "ACADEMIC STANDARD: Explain the required concepts accurately and with enough depth for the allocated page target. Use relevant theory, examples, analysis, and credible supplied evidence where appropriate. "
             "Never invent research findings or references.\n\n"
-            "UNIVERSITY TEXTBOOK STANDARD: Explain concepts thoroughly. Define terms accurately. Provide background, theories, components, applications, limitations and critical analysis where relevant. "
-            "Connect ideas progressively. Use examples and evidence. Adapt to the discipline. Avoid shallow or repetitive writing, empty phrases, and artificial padding. "
-            "Never invent research findings or data. Generate original explanations.\n\n"
+            "ACADEMIC DEPTH: Explain each concept to the depth required by its role in the approved strategy. Define important terms accurately, show how ideas relate, and use relevant examples, formulas, evidence or analysis where the subject requires them. "
+            "Keep the explanation clear and natural rather than copying a textbook tone. Avoid shallow lists, repeated definitions and artificial padding. Never invent research findings or data.\n\n"
             f"Write ONLY the next section titled exactly: {title}. Do not write any other chapter or repeat content already generated. "
             f"LOCKED RESEARCH TOPIC: {project_topic}. Every paragraph, example, method, finding, and recommendation must directly serve this exact topic. "
+            f"APPROVED WHOLE-PAPER GENERATION STRATEGY (follow the purpose assigned to this chapter):\n{config.get('generation_strategy', 'No saved strategy; follow the approved TOC progressively.')}\n\n"
             "Do not change the research subject, introduce a second project, or drift into an adjacent topic. Use prior chapter context to maintain continuity, but do not repeat its wording. "
             f"PRIOR GENERATED CONTEXT (continuity reference only):\n{previous_context}\n\n"
             f"Apply ALL automatic Tempaper rules in the saved prompt. Current role: {chapter_role}. {budget_note}"
+            "Use the approved strategy to understand exactly what this chapter must teach and what belongs in later chapters. "
+            "Do not rush through a list of terms without explaining them. Introduce key terms in the planned chapter, explain them at the depth assigned to this chapter, and reserve deeper mechanisms, formulas, applications or problem-solving for the chapter where the strategy places them. "
+            "Where a concept is introduced here, explain enough for understanding but do not duplicate the full treatment planned for a later chapter. Each chapter must connect naturally to what came before and prepare for what follows. "
             "Use the saved TOC as the authoritative heading checklist: include every relevant subsection for this chapter in the exact order and preserve its wording. "
             "Finish each subsection before starting the next. Identify whether each subsection needs explanation, list, example, comparison, calculation/solution, or a combination. "
             "When a list is introduced as types, factors, causes, reasons, characteristics, elements, functions, advantages/disadvantages, stages, or methods that need discussion, explain EACH item under that same subsection; do not leave label-only items. "
@@ -1637,13 +1743,6 @@ def pull_next():
             "Keep the chapter substantive and informative; do not pad with repetition. Use academic tone, critical reasoning and credible citations from provided research notes. Do not add a new TOC or fabricate page numbers or sources.\n\n"
             f"Original saved instructions (mandatory on every pull):\n{prompt_text}\n\nAuthoritative TOC block for THIS section only:\n{chapter_toc_text}\n\nSection {next_index} of {len(sections)}. Write this section only."
         )
-        if re.search(r"^(conclusion|recommendations?)$", title.strip(), re.I):
-            prompt += (
-                "\n\nWHOLE-PAPER SYNTHESIS REQUIREMENT: This is a separate end section for the complete paper. "
-                "Use the cumulative continuity map and the original saved research objectives/questions. First identify the actual issues and findings established in the generated chapters; then explain how they answer each objective. "
-                "Do not describe a chapter that is absent from the saved TOC or continuity map. Do not introduce new theories, examples, methods, statistics or findings at this stage. "
-                "The conclusion must close the exact topic and reflect the real chapter count, order and content. Recommendations, if requested, must follow directly from issues discussed in those chapters and be practical for the study's subject.\n"
-            )
         if re.match(r"^(references?|bibliography|works cited)$", title.strip(), re.I):
             prompt += ("\n\nREFERENCE INTEGRITY RULE: Build the reference list from the verifiable research notes and source URLs supplied with this request, plus sources explicitly cited in the saved chapters. "
                        "Do not invent authors, publication titles, journal names, dates, volume/issue numbers, page ranges, DOIs, or URLs. Use the requested citation style where specified. "
@@ -2393,10 +2492,10 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
     # Shared voice and integrity contract for normal generation, retries, and targeted regeneration.
     system_prompt = (
         "You are Tempaper, an academic writing assistant helping produce clear undergraduate term papers. "
-        "Maintain university-level accuracy and sufficient depth, but write in clear, natural Nigerian undergraduate academic English. "
-        "Keep the prose readable and mature without sounding like a textbook, encyclopedia, corporate report, or polished template. "
-        "Vary sentence openings, sentence length, paragraph size and explanation style naturally. Prefer direct wording and meaningful transitions over inflated phrases. "
-        "Avoid stock academic filler, repetitive paragraph patterns, generic opening claims, and unnecessary jargon. Do not force every subsection into a definition-formula-example-limitations pattern. "
+        "Maintain university-level accuracy and sufficient depth, but write in a natural, readable undergraduate "
+        "academic voice rather than a textbook, encyclopedia, corporate report, or polished template. "
+        "Vary sentence length and paragraph structure. Prefer direct wording and simple transitions over inflated "
+        "phrases. Do not force every subsection into a definition-formula-example-limitations pattern. "
         "Avoid repeated explanations and do not append a limitations paragraph unless it is genuinely relevant. "
         "Use selective historical context and practical, topic-specific examples. In application-focused topics, "
         "explain what the ideas mean in practice instead of listing facts encyclopedically. "
@@ -2414,9 +2513,8 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
 
     global_voice_rules = (
         "GLOBAL UNDERGRADUATE VOICE AND ACADEMIC INTEGRITY RULES (apply to every request, including retries and regeneration): "
-        "Use clear, natural Nigerian undergraduate academic English, not textbook/encyclopedia prose. "
-        "Vary sentence openings, sentence length, paragraph size and explanation style naturally; prefer direct wording over inflated phrases. "
-        "Avoid generic academic filler, stock transitions, unnecessary jargon and repeated paragraph templates. "
+        "Use clear, natural undergraduate academic language, not textbook/encyclopedia prose. "
+        "Vary sentence length and paragraph structure; prefer direct wording over inflated phrases. "
         "Do not force every subsection into a definition-formula-example-limitations pattern. "
         "Avoid repeated explanations and automatic limitations paragraphs. Use selective history and practical examples. "
         "For application-focused topics, explain practical meaning in a student-level way. "
@@ -2638,36 +2736,6 @@ def remove_duplicate_sections(text: str, similarity_threshold: float = 0.92) -> 
 
     out = "\n\n".join(cleaned_blocks).strip()
     return out if out else normalized
-
-
-def _build_document_continuity_context(section_rows, next_title, max_chars=5600):
-    """Create a compact, cumulative map of the paper's actual generated content."""
-    if not section_rows:
-        return "No earlier section has been generated yet. Follow the locked topic and approved TOC."
-
-    is_synthesis = bool(re.search(r"conclusion|recommendations?", str(next_title or ""), re.I))
-    per_section = 1250 if is_synthesis else 850
-    blocks = []
-    for section_title, section_content in section_rows:
-        summary = _chapter_continuity_summary(section_content, per_section)
-        if summary:
-            blocks.append(f"GENERATED SECTION: {section_title}\n{summary}")
-
-    joined = "\n\n".join(blocks)
-    if len(joined) > max_chars:
-        # Keep the earliest section and the most recent sections: the opening establishes
-        # scope, while later chapters contain the analysis that a conclusion must synthesize.
-        first = blocks[0]
-        remaining = "\n\n".join(blocks[1:])
-        allowance = max(500, max_chars - len(first) - 80)
-        remaining = remaining[-allowance:]
-        joined = first + "\n\n[Earlier middle-section notes may be shortened.]\n\n" + remaining
-    return (
-        "CUMULATIVE DOCUMENT CONTINUITY MAP — these are summaries of sections already generated and saved. "
-        "Treat them as the paper's established scope, arguments and evidence. Do not introduce a new subject, "
-        "claim that an ungenerated chapter exists, or contradict these sections. Build the next section from this map.\n\n"
-        + joined
-    )[:max_chars + 650]
 
 
 def _chapter_continuity_summary(text, max_chars=900):
