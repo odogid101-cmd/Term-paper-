@@ -1676,9 +1676,9 @@ def pull_next():
             "Do not invent first-person reflections, personal experience, experiments, data, sources, or opinions. Never add deliberate mistakes.\n\n"
             "ACADEMIC STANDARD: Explain the required concepts accurately and with enough depth for the allocated page target. Use relevant theory, examples, analysis, and credible supplied evidence where appropriate. "
             "Never invent research findings or references.\n\n"
-            "UNIVERSITY TEXTBOOK STANDARD: Explain concepts thoroughly. Define terms accurately. Provide background, theories, components, applications, limitations and critical analysis where relevant. "
-            "Connect ideas progressively. Use examples and evidence. Adapt to the discipline. Avoid shallow or repetitive writing, empty phrases, and artificial padding. "
-            "Never invent research findings or data. Generate original explanations.\n\n"
+            "DEPTH AND EXPLANATION STANDARD: Give each subsection the depth its subject requires. Explain important relationships, causes, consequences, comparisons, or applications where they genuinely belong. "
+            "Use specific examples and evidence from the supplied research. Do not force every subsection into the same structure, add irrelevant limitations, or repeat background already covered elsewhere. "
+            "Keep the explanation focused on the approved heading and show why the point matters to the paper's topic. Never invent research findings or data.\n\n"
             f"Write ONLY the next section titled exactly: {title}. Do not write any other chapter or repeat content already generated. "
             f"LOCKED RESEARCH TOPIC: {project_topic}. Every paragraph, example, method, finding, and recommendation must directly serve this exact topic. "
             "Do not change the research subject, introduce a second project, or drift into an adjacent topic. Use prior chapter context to maintain continuity, but do not repeat its wording. "
@@ -1696,17 +1696,48 @@ def pull_next():
         if re.search(r"^(conclusion|recommendations?)$", title.strip(), re.I):
             prompt += (
                 "\n\nWHOLE-PAPER SYNTHESIS REQUIREMENT: This is a separate end section for the complete paper. "
-                "Use the cumulative continuity map and the original saved research objectives/questions. First identify the actual issues and findings established in the generated chapters; then explain how they answer each objective. "
+                "Use the cumulative continuity map and the original saved research objectives/questions. First identify the actual issues and arguments established in the generated chapters; then explain how they answer each objective. "
                 "Do not describe a chapter that is absent from the saved TOC or continuity map. Do not introduce new theories, examples, methods, statistics or findings at this stage. "
-                "The conclusion must close the exact topic and reflect the real chapter count, order and content. Recommendations, if requested, must follow directly from issues discussed in those chapters and be practical for the study's subject.\n"
+                "The conclusion must close the exact topic and reflect the real chapter count, order and content.\n"
+            )
+        if re.fullmatch(r"recommendations?", title.strip(), re.I):
+            prompt += (
+                "\n\nRECOMMENDATIONS QUALITY RULES: Base every recommendation only on a specific issue, gap, implication, or opportunity actually discussed in the completed chapters. "
+                "Do not use fresh web research to invent new problems, and do not recommend unrelated academic-writing, database, software, or research-process activities. "
+                "Follow an explicit number of recommendations in the saved instructions; if none is specified, provide 5 to 7 well-developed recommendations. "
+                "Use a clear numbered list. Each item must begin with one direct action, identify the relevant actor or institution where the paper supports one, and briefly explain why the action follows from the discussion. "
+                "Keep each item distinct; do not restate the same action in different words. Avoid vague advice such as 'more research should be done' unless the chapters identify a precise unanswered question. "
+                "Write each recommendation as one complete, coherent paragraph. Never output partial sentence fragments, cumulative rewrites of the same opening, repeated versions of a sentence, or progress/status text. "
+                "Do not claim that a policy, programme, survey, or institution exists unless the completed paper establishes it.\n"
             )
         if re.match(r"^(references?|bibliography|works cited)$", title.strip(), re.I):
             prompt += ("\n\nREFERENCE INTEGRITY RULE: Build the reference list from the verifiable research notes and source URLs supplied with this request, plus sources explicitly cited in the saved chapters. "
                        "Do not invent authors, publication titles, journal names, dates, volume/issue numbers, page ranges, DOIs, or URLs. Use the requested citation style where specified. "
                        "Return real reference entries; never return only a heading or a blank page.")
-        research,sources=search_tavily(f"{project_topic} scholarly sources references {title}")
-        research = (research or "")[:4000]
-        content=_dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(prompt,research)))
+        # Synthesis sections must be grounded in the chapters already generated and saved.
+        # A fresh web search at this stage can introduce unrelated claims and recommendations.
+        if re.fullmatch(r"(?:conclusion|recommendations?)", title.strip(), re.I):
+            research, sources = "", []
+        else:
+            research, sources = search_tavily(f"{project_topic} scholarly sources references {title}")
+            research = (research or "")[:4000]
+        if re.fullmatch(r"recommendations?", title.strip(), re.I):
+            raw_content = generate_with_groq(prompt, research)
+            # Detect the defect before any normalizer can hide the original token-by-token echoes.
+            echo_detected = _has_progressive_echo(raw_content)
+            if echo_detected:
+                retry_prompt = (
+                    "REWRITE THE RECOMMENDATIONS FROM THE BEGINNING. Return only the finished section, not a draft or a sequence of edits. "
+                    "Write 5–7 distinct, complete numbered recommendations unless the saved instructions specify another count. "
+                    "Each item must be a full paragraph. Never repeat a sentence as it grows, output partial phrases, or include intermediate text snapshots. "
+                    "Base every item only on the completed chapters.\n\n" + prompt
+                )
+                raw_content = generate_with_groq(retry_prompt, "")
+                if _has_progressive_echo(raw_content):
+                    return jsonify({"error":"Recommendations contained repeated partial text and were not saved. Please retry generation; your completed chapters remain safe."}),502
+            content = _dedupe_repeated_headings(remove_duplicate_sections(raw_content))
+        else:
+            content=_dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(prompt,research)))
         if _chapter_number(title) is not None:
             topic_issues = _topic_alignment_issues(content, project_topic)
             if topic_issues:
@@ -2743,22 +2774,84 @@ def _chapter_continuity_summary(text, max_chars=900):
     return summary
 
 
+def _has_progressive_echo(text):
+    """Return True when three or more adjacent non-empty lines form cumulative prefixes."""
+    lines = [re.sub(r"\s+", " ", line).strip().casefold().rstrip(" .,:;–—-")
+             for line in str(text or "").splitlines() if line.strip()]
+    chain = 1
+    previous = ""
+    for line in lines:
+        if previous and line.startswith(previous) and len(line) > len(previous):
+            chain += 1
+            if chain >= 3:
+                return True
+        else:
+            chain = 1
+        previous = line
+    return False
+
+
 def _collapse_progressive_lines(text):
-    """Collapse streamed partial lines where each line is a longer prefix of the next (common on References)."""
+    """Remove cumulative partial-response echoes without deleting ordinary repeated prose.
+
+    Some upstream responses can contain a sequence such as:
+        Integrate
+        Integrate indigenous
+        Integrate indigenous trade networks
+
+    Treat it as an echoed generation sequence only when at least three consecutive
+    non-empty lines form a strict prefix chain. Keep the final, most complete line.
+    A single repeated opening phrase is not enough to trigger this cleanup.
+    """
+    lines = str(text or "").splitlines()
     out = []
-    for line in str(text or "").splitlines():
-        cur = line.strip()
-        if not cur:
-            out.append(line)
+    i = 0
+
+    def comparable(value):
+        value = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", value)
+        return re.sub(r"\s+", " ", value).strip().casefold().rstrip(" .,:;–—-")
+
+    while i < len(lines):
+        if not lines[i].strip():
+            out.append(lines[i])
+            i += 1
             continue
-        if out:
-            prev = out[-1].strip()
-            if prev and cur.startswith(prev) and 0 < (len(cur) - len(prev)) < 100:
-                out[-1] = line
+
+        run = [i]
+        j = i + 1
+        previous = comparable(lines[i])
+        while j < len(lines):
+            if not lines[j].strip():
+                # Blank lines may separate streamed snapshots; allow at most one
+                # blank line inside a candidate chain, but preserve it if no chain forms.
+                k = j + 1
+                if k >= len(lines) or not lines[k].strip():
+                    break
+                candidate = comparable(lines[k])
+                if previous and candidate.startswith(previous) and len(candidate) > len(previous):
+                    run.append(k)
+                    previous = candidate
+                    j = k + 1
+                    continue
+                break
+            candidate = comparable(lines[j])
+            if (previous and candidate.startswith(previous)
+                    and len(candidate) > len(previous)
+                    and len(candidate) <= 2200):
+                run.append(j)
+                previous = candidate
+                j += 1
                 continue
-            if prev and prev.startswith(cur) and 0 < (len(prev) - len(cur)) < 100:
-                continue
-        out.append(line)
+            break
+
+        if len(run) >= 3:
+            out.append(lines[run[-1]])
+            i = run[-1] + 1
+            continue
+
+        out.append(lines[i])
+        i += 1
+
     return "\n".join(out)
 
 
