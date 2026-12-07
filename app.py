@@ -1073,6 +1073,94 @@ def _strip_unrequested_visual_markup(content):
     return text
 
 
+
+def _normalize_numbered_list(text):
+    """Renumber standalone ordered-list items consecutively without touching headings."""
+    lines = str(text or "").splitlines()
+    out = []
+    number = 0
+    for line in lines:
+        m = re.match(r"^(\s*)(?:\d+)[.)](\s+)(.*)$", line)
+        if m:
+            number += 1
+            out.append(f"{m.group(1)}{number}.{m.group(2)}{m.group(3)}")
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _replace_abstract_in_preliminary(preliminary, abstract_text):
+    """Replace the existing Abstract body in generated preliminary pages; return None if not found."""
+    source = str(preliminary or "")
+    replacement = abstract_text.strip()
+    # Markdown heading form (the common output form used by the generator).
+    md = re.compile(
+        r"(?ims)(^\s*#{1,6}\s*abstract\s*#*\s*\n)(.*?)(?=^\s*#{1,6}\s+|\Z)"
+    )
+    updated, count = md.subn(lambda m: m.group(1) + replacement + "\n\n", source, count=1)
+    if count:
+        return updated
+    # Markdown bold-heading form.
+    bold = re.compile(r"(?ims)^(\s*\*\*abstract\*\*\s*\n)(.*?)(?=^\s*(?:\*\*|#{1,6}\s+)|\Z)")
+    updated, count = bold.subn(lambda m: m.group(1) + replacement + "\n\n", source, count=1)
+    if count:
+        return updated
+    # HTML heading / paragraph form, preserving surrounding preliminary-page markup.
+    html_patterns = [
+        re.compile(r"(?is)(<h[1-6][^>]*>\s*abstract\s*</h[1-6]>)(.*?)(?=<h[1-6]\b|\Z)"),
+        re.compile(r"(?is)(<p[^>]*>\s*<(?:strong|b)[^>]*>\s*abstract\s*</(?:strong|b)>\s*</p>)(.*?)(?=<p[^>]*>\s*<(?:strong|b)[^>]*>\s*(?:table of contents|declaration|dedication|acknowledgements?)|<h[1-6]\b|\Z)"),
+    ]
+    for html in html_patterns:
+        updated, count = html.subn(lambda m: m.group(1) + "<p>" + html_escape(replacement) + "</p>", source, count=1)
+        if count:
+            return updated
+    # Plain-text heading form, stopping at the next conventional preliminary heading.
+    plain = re.compile(
+        r"(?ims)(^\s*abstract\s*\n)(.*?)(?=^\s*(?:table of contents|acknowledgements?|declaration|dedication|list of (?:figures|tables|abbreviations))\s*$|\Z)"
+    )
+    updated, count = plain.subn(lambda m: m.group(1) + replacement + "\n\n", source, count=1)
+    return updated if count else None
+
+
+def _build_final_abstract(topic, completed_sections):
+    """Create a final abstract from completed body sections, never from imagined results."""
+    allowed = []
+    excluded = re.compile(r"^(?:preliminary|abstract|table of contents|references?|bibliography|works cited|appendices?|appendix|recommendations?)$", re.I)
+    for title, body in completed_sections:
+        clean_title = str(title or "").strip()
+        if not clean_title or excluded.match(clean_title) or clean_title.lower().startswith(("preliminary", "table of contents", "list of figures", "list of tables")):
+            continue
+        plain = content_plain_text(body or "").strip()
+        if plain:
+            allowed.append(f"SECTION: {clean_title}\n{plain}")
+    evidence = "\n\n".join(allowed)
+    prompt = (
+        "Write the FINAL ABSTRACT for this completed undergraduate term paper. Return only the abstract paragraph, followed by a separate line beginning 'Keywords:'.\n"
+        "Use this exact logic: Problem → Aim → Method → Finding → Significance. State the problem or knowledge issue the paper addresses; state one clear aim; describe the actual method in one concise sentence (for example, conceptual discussion or review of sources only if the paper supports that); report what the completed paper actually established; explain why that matters or what it implies.\n"
+        "Length: 150–250 words for the abstract paragraph only. Prefer one paragraph; at most two short paragraphs. Use simple past tense for actual findings (for example, 'The study found...'). Do not claim experiments, surveys, data analysis or empirical results unless they are explicitly present in the supplied paper. No formula, table, figure, citation, chapter numbers, chapter-by-chapter narration, or new story. Do not list every subsection or give a miniature table of contents. Describe the broad subject and what the paper explains, rather than listing illustrative examples. Use clear, natural undergraduate academic English and avoid stock AI phrases. End with 4–5 concise keywords on a new line.\n"
+        "Ground every statement in the completed paper below. If the paper does not establish a result, describe the main understanding reached through its discussion rather than inventing a finding.\n\n"
+        f"LOCKED TOPIC: {topic}\n\nCOMPLETED PAPER CONTENT:\n{evidence[:26000]}"
+    )
+    raw = generate_with_groq(prompt, max_tokens=650)
+    raw = re.sub(r"(?is)^\s*(?:abstract\s*:?\s*)", "", str(raw or "")).strip()
+    raw = re.sub(r"(?im)^\s*#{1,6}\s*abstract\s*$", "", raw).strip()
+    def valid_abstract(candidate):
+        body = re.sub(r"(?im)^\s*keywords\s*:.+$", "", candidate).strip()
+        words = re.findall(r"\b[\w’'-]+\b", body)
+        keyword_match = re.search(r"(?im)^\s*keywords\s*:\s*(.+)$", candidate)
+        keyword_count = len([x for x in re.split(r"[,;]", keyword_match.group(1)) if x.strip()]) if keyword_match else 0
+        paragraphs = [x for x in re.split(r"\n\s*\n", body) if x.strip()]
+        forbidden_chapter_narration = re.search(r"(?i)\b(?:chapter\s*(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)|the first chapter|the next chapter|the final chapter)\b", body)
+        has_citation_or_figure = re.search(r"(?i)\b(?:fig(?:ure)?\.?\s*\d|table\s*\d)\b|\[[0-9]{1,3}\]|\([^)]*,\s*\d{4}\)", body)
+        return 150 <= len(words) <= 250 and 1 <= len(paragraphs) <= 2 and 4 <= keyword_count <= 5 and not forbidden_chapter_narration and not has_citation_or_figure
+    if not valid_abstract(raw):
+        retry = prompt + "\n\nSTRICT REWRITE: Return 150–250 words in the abstract paragraph (not counting keywords), one paragraph preferred and maximum two. Then exactly one Keywords line with 4–5 terms. Do not add a heading, chapter narration, citations, figure/table references or formulas."
+        raw = generate_with_groq(retry, max_tokens=650)
+        raw = re.sub(r"(?is)^\s*(?:abstract\s*:?\s*)", "", str(raw or "")).strip()
+    if not valid_abstract(raw):
+        raise ValueError("The final abstract did not pass the required length, structure, keyword, and no-chapter-narration checks.")
+    return raw
+
 @app.route("/prompt-builder", methods=["POST", "GET"])
 def prompt_builder():
     if request.method == "GET":
@@ -1126,7 +1214,15 @@ COVER PAGE: include the topic in a prominent centered bold heading and all avail
 PRELIMINARY PAGES: arrange each page heading centered and bold; body paragraphs justified. Use conventional academic order where appropriate: cover/title page, certification/approval, declaration, dedication, acknowledgements, abstract, table of contents, list of tables/figures/abbreviations if relevant. Cover page has no visible page number; preliminary pages use lower-case Roman numerals; main chapters use Arabic numerals. Keep preliminary headings centered and bold, and body paragraphs justified.
 TABLE OF CONTENTS: include preliminary items, every chapter and its subheadings, conclusion/recommendations, references and appendices when relevant. Do not invent page numbers in generated prose. The app will recalculate TOC page numbers from the current rendered/paginated document after each Pull Next or edit/regeneration; preserve TOC entry wording and update matching page values rather than creating a new TOC code.
 MASTER PLAN LOCK: The AUTHORITATIVE MASTER DISCUSSION PLAN saved with the prompt code is the single source of truth. Follow its topic scope, chapter allocation, exact numbered headings, and discussion points throughout every Pull Next. Do not replace the plan, change the chapter sequence, omit a required point, add unrelated points, or duplicate material under another heading. Before accepting each generated section, check it against the assigned chapter and subheading coverage note. If the TOC and plan wording differ slightly, preserve the approved TOC heading text while keeping the underlying plan scope. Any transition at the end of a chapter must accurately preview the next chapter's actual approved subject, not a generic or unrelated topic. The Abstract is an advance summary based on the plan; the Conclusion and Recommendations must instead be based on the completed chapters.
-ACADEMIC QUALITY: Maintain accurate university-level content and enough depth for the requested page target, but use a natural undergraduate academic voice. Explain the topic clearly without sounding like an encyclopedia or textbook. Vary sentence length and paragraph structure; use straightforward transitions. Choose a structure that fits each subsection instead of repeating a fixed definition-formula-example-limitations pattern. Avoid re-explaining the same point and do not add a limitations paragraph unless it is useful. Use selective historical background and practical examples. Never invent personal experiences, experiments, sources, quotations, data, findings, or claims. Keep dedication, declaration, and acknowledgements brief and plain. Each next pull must follow these rules, the saved TOC, and the current chapter's role.
+ACADEMIC QUALITY: Maintain accurate university-level content and enough depth for the requested page target, using natural, clear undergraduate academic English. Explain ideas directly without sounding like an encyclopedia, textbook, chatbot, or promotional article. Vary sentence openings, sentence length, paragraph size, and transitions. Avoid stock AI phrases, repeated signposting, formulaic paragraph patterns, inflated vocabulary, and repeated conclusions such as “in conclusion”, “overall”, “it is worth noting”, “building on the foregoing”, or “the chapter highlighted”. Do not deliberately add mistakes or imitate a student's errors. Never invent personal experiences, experiments, sources, quotations, data, findings, or claims. Keep dedication, declaration, and acknowledgements brief and plain. Each next pull must follow these rules, the saved TOC, and the current chapter's role.
+SECTION-SPECIFIC CONTRACTS:
+ABSTRACT: 150–250 words, preferably one paragraph and no more than two short paragraphs. Follow Problem → Aim → Method → Finding → Significance. The early abstract is a provisional overview based only on the approved plan; the final abstract must be refreshed after all chapters are generated so findings come from the completed paper. No formulas, tables, figures, citations, chapter-by-chapter narration, or invented examples/results. End with 4–5 keywords on a new line.
+INTRODUCTION / OPENING CHAPTER: Move logically from topic background to the specific problem, aim, objectives, research questions where relevant, significance, scope/limitations, and key definitions where appropriate. Include only elements relevant to the approved plan and institution instructions. Do not reveal final findings or write the conclusion here.
+BODY CHAPTERS: Follow the approved chapter purpose and subsection coverage exactly. Explain concepts before relying on them later; build on earlier chapters instead of restarting the subject. Each subsection answers its heading, uses appropriate depth and evidence, and avoids duplicating earlier explanations. Examples must clarify a concept and must not replace the explanation of the concept itself.
+CONCLUSION: Write a unified whole-paper synthesis in coherent prose. Revisit the overall aim, bring together the most important findings/arguments across the completed paper, explain how they answer the research problem/objectives, and state the overall meaning or implication. Do not narrate chapters, repeat the TOC, introduce new topics/evidence/examples, or turn the conclusion into recommendations.
+RECOMMENDATIONS: Give distinct, practical actions that follow directly from issues or findings actually established in the paper. Number continuously 1, 2, 3, etc. Each item states an action, the responsible actor where supported, and a brief reason. Do not repeat actions, insert chapter summaries, or invent problems.
+REFERENCES: Use only identifiable sources actually cited or used. Match the requested style and check citation/reference consistency. Never fabricate source details.
+APPENDICES: Include only genuine, relevant supporting material that exists in or is supplied for the paper. Never invent datasets, surveys, maps, interviews, experimental records, or documents. Omit appendices when no relevant supporting material exists.
 
 DOCUMENT QUALITY (ALWAYS):
 Write like a professional Word term-paper, not a chatbot.
@@ -1147,7 +1243,7 @@ Write like a professional Word term-paper, not a chatbot.
         f"Chapter count: {config['chapters']} (user-selectable flexible range: 1–12). Conclusion arrangement: separate heading after the final chapter.\n"
         f"Additional instructions: {config.get('instructions','Use formal academic writing, credible sources, and consistent citations.')}\n\n"
         f"{automatic_rules}"
-        + ("\n\nABSTRACT STYLE LOCK: The abstract is one unified, connected paragraph summarising the whole paper. Never narrate it chapter by chapter, never list chapter numbers, and never use 'Chapter One introduces' or 'Chapter Two discusses'. Summarise the overall subject, purpose, main themes across the paper, and intended contribution in plain, clear undergraduate academic English.\n" )
+        + ("\n\nABSTRACT STYLE LOCK: The abstract describes the broad subject, the problem or knowledge issue, aim, approach, main areas of coverage and significance. It explains what the paper is about and what understanding it develops; it does not list every example, subsection, formula or chapter. One connected paragraph, 150–250 words, plus 4–5 keywords on a new line. No chapter narration, citations, formulas, tables or figures. The preliminary abstract is provisional and the final merge refreshes it from completed content.\n" )
         + ("\n\nILLUSTRATION MODE: ON. In every relevant body chapter, identify only genuinely useful visual illustration opportunities. At a natural point in the explanation, insert a standalone marker on its own line using this exact syntax: [[ADD_IMAGE_HERE|MAIN LABEL|SUB-LABEL]]. MAIN LABEL is a short topic label (e.g. Vector Motion); SUB-LABEL is a concise descriptive caption for the illustration. Usually 1–3 markers per chapter, only when they add educational value. Do not invent image URLs or generate images. The student uploads the actual image after generation. Never place markers in references, bibliography, or contents pages.\n" if _is_explicit_image_opt_in(config) else "\n\nILLUSTRATION MODE: OFF. Do not create image placeholders or image markers.\n"))
     # PLAN FIRST: create the authoritative topic map before issuing the prompt code.
     # The saved plan is then reused by TOC creation and every later generation stage.
@@ -1276,7 +1372,7 @@ def paper_start():
             cur.execute("UPDATE paper_tocs SET toc_text=%s,sections_json=%s::jsonb,updated_at=CURRENT_TIMESTAMP WHERE user_id=%s AND toc_code=%s",
                         (toc_text, json.dumps(sections), int(uid), tc))
         research,sources=search_tavily(prompt_text)
-        prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE: center the full topic in bold; include institution, faculty, department, course title/code, student name, registration number, lecturer/supervisor, academic session, and submission date. For each missing value, leave a visible blank line (____________________); do not invent details. Each preliminary-page heading must be centered and bold; body paragraphs must be justified. Put the cover first with no visible page number; use lower-case Roman numeral pagination for following preliminary pages. ABSTRACT RULE (IMPORTANT): Write the Abstract NOW, before any chapter has been generated. Use ONLY the approved topic, purpose, scope, master discussion plan and TOC. Write ONE unified, connected abstract in a single coherent paragraph (normally about 150–250 words, unless the institution specifies otherwise). Explain the subject and purpose of the whole paper, the main themes and concepts it will discuss across all chapters, the approach or type of discussion where relevant, and the overall value or intended contribution. The abstract must read as a summary of the COMPLETE PAPER, not as a table of contents. NEVER narrate the paper chapter by chapter: do not write phrases such as “Chapter One introduces…”, “Chapter Two discusses…”, “the first chapter…”, or “the next chapter…”. Combine related themes naturally instead of assigning each theme to a chapter. Do NOT use bullet points, numbered points, separate mini-paragraphs, or a sequence of chapter summaries. Do NOT pretend to have read completed chapters, report findings/results that do not yet exist, claim experiments or research outcomes, or introduce topics absent from the plan. Do not include figure numbers, image references, or claims that visuals are present unless the student explicitly opted in. The Abstract is a preliminary page and must be placed after Acknowledgements (where included) and before the Table of Contents. Use clear, plain undergraduate-level language. Keep dedication, declaration, and acknowledgements brief and sincere, without flowery wording. Do not invent personal experiences, names, or signatures. Do not include TOC entries or fabricated page numbers.\n\n"
+        prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE: center the full topic in bold; include institution, faculty, department, course title/code, student name, registration number, lecturer/supervisor, academic session, and submission date. For each missing value, leave a visible blank line (____________________); do not invent details. Each preliminary-page heading must be centered and bold; body paragraphs must be justified. Put the cover first with no visible page number; use lower-case Roman numeral pagination for following preliminary pages. ABSTRACT RULE (IMPORTANT): Write a PROVISIONAL abstract now because the chapters have not yet been generated. Use ONLY the approved topic, purpose, scope and master discussion plan. Write 150–250 words, preferably one connected paragraph (maximum two short paragraphs). Explain the broad subject, the problem or knowledge issue, the aim, the main areas the paper intends to examine, and why the subject matters. Do not invent completed findings, experiments, data or results. Do not narrate chapters, list every subsection, or turn the abstract into a miniature table of contents. Do not include formulas, tables, figures, citations or unsupported examples. End with 4–5 keywords on a new line. This provisional abstract MUST be replaced during final merge by a final abstract based on the actual completed chapters. Place the abstract after Acknowledgements (where included) and before the Table of Contents. Use clear, plain undergraduate-level language. Keep dedication, declaration, and acknowledgements brief and sincere, without flowery wording. Do not invent personal experiences, names, or signatures. Do not include TOC entries or fabricated page numbers.\n\n"
                 f"SAVED PROMPT:\n{prompt_text}\n\nMASTER ACADEMIC BLUEPRINT:\n{config.get('academic_plan','')}\n\nAPPROVED TABLE OF CONTENTS AND CHAPTER PLAN (use this to keep the abstract and scope aligned with the actual document):\n{toc_text}\n\nResearch notes:\n{research}\n\nWrite the preliminary material only.")
         prelim=remove_duplicate_sections(generate_with_groq(prompt))
         if not _is_explicit_image_opt_in(config):
@@ -1738,14 +1834,22 @@ def pull_next():
             "Keep the chapter substantive and informative; do not pad with repetition. Use academic tone, critical reasoning and credible citations from provided research notes. Do not add a new TOC or fabricate page numbers or sources.\n\n"
             f"Original saved instructions (mandatory on every pull):\n{prompt_text}\n\nMASTER ACADEMIC BLUEPRINT (follow consistently; do not introduce unplanned topics):\n{config.get('academic_plan','')}\n\nAuthoritative TOC block for THIS section only:\n{chapter_toc_text}\n\nSection {next_index} of {len(sections)}. Write this section only."
         )
+        # Section-specific academic contract: each document component has a different job.
+        if re.search(r"^(?:chapter\s*1|chapter\s*i|introduction|background)\b", title.strip(), re.I):
+            prompt += ("\n\nOPENING CHAPTER CONTRACT: Build a clear path from general background to the specific topic/problem. Include the problem statement, one clear aim, relevant objectives and research questions, significance, scope/limitations and definitions only where they belong in the approved TOC/plan. Do not force headings that are not approved. Do not report final findings or write a conclusion.\n")
+        elif re.fullmatch(r"conclusion", title.strip(), re.I):
+            prompt += ("\n\nCONCLUSION CONTRACT: Produce one complete, unified conclusion for the whole paper, normally 3–6 coherent paragraphs (unless the saved instructions specify another length). Start from the overall aim/problem, synthesise the actual findings and arguments across the completed chapters, explain what they collectively establish, show how the aim/objectives were addressed, and close with the overall significance. Do NOT use chapter labels or phrases such as 'Chapter One discussed', 'Chapter Two highlighted', 'the first chapter', or 'the final chapter'. Do not provide a chapter-by-chapter recap, numbered recommendations, a new example, new evidence, or a new topic. Do not repeat the abstract.\n")
+        elif re.fullmatch(r"recommendations?", title.strip(), re.I):
+            prompt += ("\n\nRECOMMENDATIONS CONTRACT: Produce one complete recommendations section, not fragments interspersed with chapter summaries. Use a numbered list starting at 1 and increasing consecutively without restarting. Every item must be a distinct actionable recommendation supported by an issue/finding in the completed paper; identify the responsible person/group where the paper supports it and explain briefly why the action follows. Keep each item as one coherent paragraph. Do not insert 'Chapter 2 highlighted...' or other chapter summaries between items. No invented problems, organisations, policies, projects or data.\n")
+        elif re.match(r"^(?:appendices|appendix)\b", title.strip(), re.I):
+            prompt += ("\n\nAPPENDIX CONTRACT: Include only actual supporting material supplied or established in the paper. Do not invent datasets, raw observations, surveys, maps, interview transcripts, instruments or institutional contact lists. If no supporting material exists, state that no appendices are necessary or return only the approved relevant appendix content.\n")
+        elif re.fullmatch(r"(?:references?|bibliography|works cited)", title.strip(), re.I):
+            prompt += ("\n\nREFERENCES CONTRACT: Include only real, identifiable sources actually cited or used in the generated paper. Never create plausible-looking but unverified references. Preserve the requested citation style and make each entry complete only to the extent supported by source information.\n")
         allow_visual_placeholders = _is_explicit_image_opt_in(config) and bool(config.get("use_visual_placeholders", True))
         prompt += ("\n\nFINAL VISUAL POLICY OVERRIDE: The student explicitly opted in to illustrations. Insert only useful, topic-specific placeholders from the approved blueprint, using [[ADD_IMAGE_HERE|MAIN LABEL|DESCRIPTIVE CAPTION]]. Never generate actual image files or invent image URLs." if allow_visual_placeholders else "\n\nFINAL VISUAL POLICY OVERRIDE: TEXT ONLY. The student did not explicitly opt in to images. Do not output image placeholders, figure markers, diagrams, graphs, or image instructions, even if the blueprint recommends them. Explain relevant ideas in text and equations. This overrides every conflicting instruction.")
-        if re.search(r"^(conclusion|recommendations?)$", title.strip(), re.I):
+        if re.fullmatch(r"conclusion", title.strip(), re.I):
             prompt += (
-                "\n\nWHOLE-PAPER SYNTHESIS REQUIREMENT: This is a separate end section for the complete paper. "
-                "Use the cumulative continuity map and the original saved research objectives/questions. First identify the actual issues and arguments established in the generated chapters; then explain how they answer each objective. "
-                "Do not describe a chapter that is absent from the saved TOC or continuity map. Do not introduce new theories, examples, methods, statistics or findings at this stage. "
-                "The conclusion must close the exact topic and reflect the real chapter count, order and content.\n"
+                "\n\nWHOLE-PAPER SYNTHESIS REQUIREMENT: Use the cumulative continuity map, actual saved chapter text and original aim/objectives. Write a single integrated conclusion that combines the paper's main findings and arguments into an overall answer. Never organise the conclusion as a chapter-by-chapter report and never mention chapter numbers. Explain what the completed discussion collectively establishes and why it matters. No new evidence, examples, statistics, sources or claims.\n"
             )
         if re.fullmatch(r"recommendations?", title.strip(), re.I):
             prompt += (
@@ -1783,8 +1887,20 @@ def pull_next():
                 if _has_progressive_echo(raw_content):
                     return jsonify({"error":"Recommendations contained repeated partial text and were not saved. Please retry generation; your completed chapters remain safe."}),502
             content = _dedupe_repeated_headings(remove_duplicate_sections(raw_content))
+            content = _normalize_numbered_list(content)
         else:
             content=_dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(prompt,research)))
+        if re.fullmatch(r"conclusion", title.strip(), re.I):
+            chapter_narration = re.search(r"(?i)\b(?:chapter\s*(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)|the first chapter|the next chapter|the final chapter)\b", content_plain_text(content))
+            if chapter_narration:
+                retry_conclusion = (
+                    "REWRITE THIS CONCLUSION AS A WHOLE-PAPER SYNTHESIS. Remove all chapter-by-chapter narration and chapter-number references. "
+                    "Write coherent paragraphs that synthesise only the actual completed paper's findings and arguments, answer its aim/objectives, and state the overall significance. "
+                    "Do not add recommendations or new information. Return only the finished conclusion.\n\n" + prompt + "\n\nPrevious draft to correct:\n" + content_plain_text(content)
+                )
+                content = _dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(retry_conclusion, max_tokens=1800)))
+                if re.search(r"(?i)\b(?:chapter\s*(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)|the first chapter|the next chapter|the final chapter)\b", content_plain_text(content)):
+                    return jsonify({"error":"The conclusion still reads like a chapter-by-chapter summary. Nothing was saved; please retry generation.", "check":"whole_paper_conclusion"}),502
         if _chapter_number(title) is not None:
             topic_issues = _topic_alignment_issues(content, project_topic)
             if topic_issues:
@@ -1885,6 +2001,25 @@ def merge_paper():
             rows=cur.fetchall()
             if not rows:
                 return jsonify({"error":"There is no generated content to merge."}),400
+            # The preliminary abstract was necessarily provisional. Replace it now with
+            # a final abstract grounded in the actual completed chapters and saved sections.
+            cur.execute("SELECT pr.config_json FROM paper_projects p JOIN paper_prompts pr ON pr.prompt_code=p.prompt_code WHERE p.id=%s AND p.user_id=%s",(int(pid),int(uid)))
+            config_row=cur.fetchone()
+            merge_config=(config_row[0] or {}) if config_row else {}
+            topic=str(merge_config.get("topic") or "")
+            final_abstract=_build_final_abstract(topic, rows)
+            preliminary_updated=False
+            for row_pos,(row_title,row_content) in enumerate(rows):
+                if str(row_title or "").strip().lower() in {"preliminary pages and table of contents","preliminary pages"}:
+                    revised_prelim=_replace_abstract_in_preliminary(row_content, final_abstract)
+                    if revised_prelim is not None:
+                        rows[row_pos]=(row_title,revised_prelim)
+                        cur.execute("UPDATE paper_sections SET content_text=%s,word_count=%s,updated_at=CURRENT_TIMESTAMP WHERE project_id=%s AND order_no=0",
+                                    (revised_prelim,len(content_plain_text(revised_prelim).split()),int(pid)))
+                        preliminary_updated=True
+                    else:
+                        logger.warning("Final abstract generated but existing preliminary abstract heading was not found for project %s",pid)
+                    break
             chunks=[]
             toc_inserted=False
             for row_index,(title,content) in enumerate(rows):
@@ -1914,7 +2049,7 @@ def merge_paper():
                         (merged_content,int(pid),int(uid)))
         conn.commit()
         return jsonify({"message":"Paper merged into one document. Inline Edit is now disabled for this merged file.",
-                        "merged":True,"merged_content":merged_content,"title":"Complete Term Paper"}),200
+                        "merged":True,"merged_content":merged_content,"title":"Complete Term Paper","final_abstract_updated":preliminary_updated}),200
     except Exception as e:
         _safe_rollback(conn)
         logger.exception("Paper merge failed")
