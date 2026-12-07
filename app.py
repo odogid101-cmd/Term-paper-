@@ -1045,6 +1045,34 @@ def _section_items(toc_text, config):
     return final + end_items
 
 
+def _is_explicit_image_opt_in(config):
+    """Images are enabled only by an affirmative, explicit user selection."""
+    if not isinstance(config, dict):
+        return False
+    value = config.get("include_images", False)
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes", "on"}
+    return False
+
+
+def _strip_unrequested_visual_markup(content):
+    """Remove any image/figure markup if the student did not opt in."""
+    text = str(content or "")
+    text = re.sub(r"(?is)<(img|figure)\b[^>]*>.*?</\1\s*>", "", text)
+    text = re.sub(r"(?is)<img\b[^>]*/?>", "", text)
+    text = re.sub(r"(?is)<figcaption\b[^>]*>.*?</figcaption\s*>", "", text)
+    text = re.sub(r"(?im)^\s*\[\[ADD_IMAGE_HERE\|.*?\]\]\s*$", "", text)
+    # Remove complete sentences that point to figures which will not exist in text-only mode.
+    text = re.sub(
+        r"(?is)(?:^|(?<=[.!?])\s*)[^.!?]*(?:Fig(?:ure)?\.?\s*\d+(?:\.\d+)*|\[\[ADD_IMAGE_HERE\|)[^.!?]*[.!?]?",
+        " ", text,
+    )
+    text = re.sub(r"(?im)^\s*\[\[ADD_IMAGE_HERE\|.*?\]\]\s*$", "", text)
+    return text
+
+
 @app.route("/prompt-builder", methods=["POST", "GET"])
 def prompt_builder():
     if request.method == "GET":
@@ -1069,7 +1097,7 @@ def prompt_builder():
             "topic":title, "pages":max(1,min(500,int(config.get("pages",20)))),
             "chapters":max(1,min(12,int(config.get("chapters",5)))),
             "conclusion_mode":"separate",
-            "include_images": bool(config.get("include_images", False)),
+            "include_images": _is_explicit_image_opt_in(config),
             "body_font_size":max(8,min(24,int(config.get("body_font_size",12)))),
             "heading1_size":max(8,min(36,int(config.get("heading1_size",14)))),
             "heading2_size":max(8,min(32,int(config.get("heading2_size",14)))),
@@ -1119,7 +1147,8 @@ Write like a professional Word term-paper, not a chatbot.
         f"Chapter count: {config['chapters']} (user-selectable flexible range: 1–12). Conclusion arrangement: separate heading after the final chapter.\n"
         f"Additional instructions: {config.get('instructions','Use formal academic writing, credible sources, and consistent citations.')}\n\n"
         f"{automatic_rules}"
-        + ("\n\nILLUSTRATION MODE: ON. In every relevant body chapter, identify only genuinely useful visual illustration opportunities. At a natural point in the explanation, insert a standalone marker on its own line using this exact syntax: [[ADD_IMAGE_HERE|MAIN LABEL|SUB-LABEL]]. MAIN LABEL is a short topic label (e.g. Vector Motion); SUB-LABEL is a concise descriptive caption for the illustration. Usually 1–3 markers per chapter, only when they add educational value. Do not invent image URLs or generate images. The student uploads the actual image after generation. Never place markers in references, bibliography, or contents pages.\n" if config.get('include_images') else "\n\nILLUSTRATION MODE: OFF. Do not create image placeholders or image markers.\n"))
+        + ("\n\nABSTRACT STYLE LOCK: The abstract is one unified, connected paragraph summarising the whole paper. Never narrate it chapter by chapter, never list chapter numbers, and never use 'Chapter One introduces' or 'Chapter Two discusses'. Summarise the overall subject, purpose, main themes across the paper, and intended contribution in plain, clear undergraduate academic English.\n" )
+        + ("\n\nILLUSTRATION MODE: ON. In every relevant body chapter, identify only genuinely useful visual illustration opportunities. At a natural point in the explanation, insert a standalone marker on its own line using this exact syntax: [[ADD_IMAGE_HERE|MAIN LABEL|SUB-LABEL]]. MAIN LABEL is a short topic label (e.g. Vector Motion); SUB-LABEL is a concise descriptive caption for the illustration. Usually 1–3 markers per chapter, only when they add educational value. Do not invent image URLs or generate images. The student uploads the actual image after generation. Never place markers in references, bibliography, or contents pages.\n" if _is_explicit_image_opt_in(config) else "\n\nILLUSTRATION MODE: OFF. Do not create image placeholders or image markers.\n"))
     # PLAN FIRST: create the authoritative topic map before issuing the prompt code.
     # The saved plan is then reused by TOC creation and every later generation stage.
     plan_prompt=(
@@ -1178,7 +1207,7 @@ def build_toc():
                 "Assess visual needs separately: classify as REQUIRED, HELPFUL, or NOT_NEEDED. REQUIRED means the topic cannot be adequately taught or explained without a visual representation (for example, a specific structure, apparatus, field pattern, process or spatial relationship); HELPFUL means it may improve understanding but prose is sufficient; NOT_NEEDED means visuals add no real value. Recommend only specific visuals and describe exactly what each should depict. "
                 "Respect explicit lecturer/institution instructions absolutely. If they prohibit images/diagrams/graphs, mark visuals NOT_NEEDED_FOR_OUTPUT and explain that the concept must instead be explained in text; never override an explicit prohibition. A student's optional image preference is not the same as a lecturer prohibition. "
                 "Return a clear structured plan with: DISCIPLINE, TOPIC SCOPE, MAJOR DISCUSSION POINTS, CHAPTER ALLOCATION, TECHNICAL/QUANTITATIVE REQUIREMENTS, VISUAL REQUIREMENT (REQUIRED/HELPFUL/NOT_NEEDED), REASONS, SPECIFIC VISUAL PLACEHOLDERS, and QUALITY CHECKS. Do not write the paper or TOC yet. Do not add unrelated content.\n\n"
-                f"LOCKED TOPIC: {title}\nREQUESTED MAIN-BODY PAGES: {config.get('pages',20)}\nEXACT CHAPTER COUNT: {config.get('chapters',5)}\nSTUDENT IMAGE PREFERENCE: {'images allowed' if config.get('include_images') else 'student selected no images'}\nLECTURER / STUDENT INSTRUCTIONS: {config.get('instructions','None supplied')}\nSAVED GENERATION RULES: {prompt_text}"
+                f"LOCKED TOPIC: {title}\nREQUESTED MAIN-BODY PAGES: {config.get('pages',20)}\nEXACT CHAPTER COUNT: {config.get('chapters',5)}\nSTUDENT IMAGE PREFERENCE: {'images allowed' if _is_explicit_image_opt_in(config) else 'student selected no images'}\nLECTURER / STUDENT INSTRUCTIONS: {config.get('instructions','None supplied')}\nSAVED GENERATION RULES: {prompt_text}"
             )
             academic_plan=normalize_server_text(generate_with_groq(plan_prompt))
             if not academic_plan or len(academic_plan.split()) < 80:
@@ -1192,7 +1221,7 @@ def build_toc():
         visual_required = bool(re.search(r"VISUAL REQUIREMENT\s*[:=-]\s*REQUIRED\b", academic_plan, re.I)) and not explicit_no_visuals
         # Visuals are strictly opt-in. A topic planner may recommend them, but it must
         # never override the student's unchecked image preference or trigger a prompt.
-        use_visual_placeholders = bool(config.get("include_images")) and not explicit_no_visuals
+        use_visual_placeholders = _is_explicit_image_opt_in(config) and not explicit_no_visuals
         prompt=("Create a complete academic TABLE OF CONTENTS for ONE coherent undergraduate research project. Use the academic blueprint below as the master plan. Include all essential points in their assigned chapters, in logical order, without adding unrelated sections. Include exactly the requested number of chapters, numbered sequentially from Chapter 1 to Chapter N. Each chapter must have a meaningful, topic-specific title and numbered subsections that map to the blueprint. Do not treat subsections as separate chapters. After the final chapter, include a standalone heading exactly 'Conclusion', then Recommendations if appropriate, References, and Appendices if relevant. Include preliminary pages in conventional order. One entry per line; no page numbers; no duplicate headings. Do not write the paper.\n\n"
                 f"LOCKED TOPIC: {title}\nEXACT CHAPTER COUNT: {config.get('chapters',5)}\nACADEMIC BLUEPRINT (AUTHORITATIVE):\n{academic_plan}\n"
                 f"VISUAL PLACEHOLDER POLICY: {'The student explicitly enabled illustrations. Include only useful, topic-specific placeholders recommended by the blueprint. Never generate actual image files or invent image URLs.' if use_visual_placeholders else 'TEXT-ONLY MODE: The student has not enabled illustrations. Do not add image, diagram, graph, figure, or visual placeholders, even if the blueprint recommends them. Explain the ideas in words and equations instead.'}\n"
@@ -1247,9 +1276,11 @@ def paper_start():
             cur.execute("UPDATE paper_tocs SET toc_text=%s,sections_json=%s::jsonb,updated_at=CURRENT_TIMESTAMP WHERE user_id=%s AND toc_code=%s",
                         (toc_text, json.dumps(sections), int(uid), tc))
         research,sources=search_tavily(prompt_text)
-        prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE: center the full topic in bold; include institution, faculty, department, course title/code, student name, registration number, lecturer/supervisor, academic session, and submission date. For each missing value, leave a visible blank line (____________________); do not invent details. Each preliminary-page heading must be centered and bold; body paragraphs must be justified. Put the cover first with no visible page number; use lower-case Roman numeral pagination for following preliminary pages. ABSTRACT RULE (IMPORTANT): Write the Abstract NOW, before any chapter has been generated. Use ONLY the ABSTRACT PLAN, approved master discussion plan, topic purpose and approved TOC to describe what the paper covers. Briefly preview the actual planned chapter discussions in a coherent summary. Do NOT pretend to have read completed chapters, report findings/results that do not yet exist, claim experiments or research outcomes, or introduce topics absent from the plan. The Abstract is a preliminary page and must be placed after Acknowledgements (where included) and before the Table of Contents. Use clear, plain undergraduate-level language for the abstract and other preliminary material. Keep dedication, declaration, and acknowledgements brief and sincere, without flowery wording. Do not invent personal experiences, names, or signatures. Do not include TOC entries or fabricated page numbers.\n\n"
+        prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE: center the full topic in bold; include institution, faculty, department, course title/code, student name, registration number, lecturer/supervisor, academic session, and submission date. For each missing value, leave a visible blank line (____________________); do not invent details. Each preliminary-page heading must be centered and bold; body paragraphs must be justified. Put the cover first with no visible page number; use lower-case Roman numeral pagination for following preliminary pages. ABSTRACT RULE (IMPORTANT): Write the Abstract NOW, before any chapter has been generated. Use ONLY the approved topic, purpose, scope, master discussion plan and TOC. Write ONE unified, connected abstract in a single coherent paragraph (normally about 150–250 words, unless the institution specifies otherwise). Explain the subject and purpose of the whole paper, the main themes and concepts it will discuss across all chapters, the approach or type of discussion where relevant, and the overall value or intended contribution. The abstract must read as a summary of the COMPLETE PAPER, not as a table of contents. NEVER narrate the paper chapter by chapter: do not write phrases such as “Chapter One introduces…”, “Chapter Two discusses…”, “the first chapter…”, or “the next chapter…”. Combine related themes naturally instead of assigning each theme to a chapter. Do NOT use bullet points, numbered points, separate mini-paragraphs, or a sequence of chapter summaries. Do NOT pretend to have read completed chapters, report findings/results that do not yet exist, claim experiments or research outcomes, or introduce topics absent from the plan. Do not include figure numbers, image references, or claims that visuals are present unless the student explicitly opted in. The Abstract is a preliminary page and must be placed after Acknowledgements (where included) and before the Table of Contents. Use clear, plain undergraduate-level language. Keep dedication, declaration, and acknowledgements brief and sincere, without flowery wording. Do not invent personal experiences, names, or signatures. Do not include TOC entries or fabricated page numbers.\n\n"
                 f"SAVED PROMPT:\n{prompt_text}\n\nMASTER ACADEMIC BLUEPRINT:\n{config.get('academic_plan','')}\n\nAPPROVED TABLE OF CONTENTS AND CHAPTER PLAN (use this to keep the abstract and scope aligned with the actual document):\n{toc_text}\n\nResearch notes:\n{research}\n\nWrite the preliminary material only.")
         prelim=remove_duplicate_sections(generate_with_groq(prompt))
+        if not _is_explicit_image_opt_in(config):
+            prelim = _strip_unrequested_visual_markup(prelim)
         with conn.cursor() as cur:
             cur.execute("INSERT INTO paper_projects (user_id,prompt_code,toc_code,current_index) VALUES (%s,%s,%s,0) RETURNING id",(int(uid),pc,tc)); pid=cur.fetchone()[0]
             cur.execute("INSERT INTO paper_sections (project_id,order_no,section_key,section_title,content_text,word_count) VALUES (%s,0,'preliminary','Preliminary Pages and Table of Contents',%s,%s)",(pid,prelim,len(prelim.split())))
@@ -1707,7 +1738,7 @@ def pull_next():
             "Keep the chapter substantive and informative; do not pad with repetition. Use academic tone, critical reasoning and credible citations from provided research notes. Do not add a new TOC or fabricate page numbers or sources.\n\n"
             f"Original saved instructions (mandatory on every pull):\n{prompt_text}\n\nMASTER ACADEMIC BLUEPRINT (follow consistently; do not introduce unplanned topics):\n{config.get('academic_plan','')}\n\nAuthoritative TOC block for THIS section only:\n{chapter_toc_text}\n\nSection {next_index} of {len(sections)}. Write this section only."
         )
-        allow_visual_placeholders = bool(config.get("include_images", False)) and bool(config.get("use_visual_placeholders", config.get("include_images", False)))
+        allow_visual_placeholders = _is_explicit_image_opt_in(config) and bool(config.get("use_visual_placeholders", True))
         prompt += ("\n\nFINAL VISUAL POLICY OVERRIDE: The student explicitly opted in to illustrations. Insert only useful, topic-specific placeholders from the approved blueprint, using [[ADD_IMAGE_HERE|MAIN LABEL|DESCRIPTIVE CAPTION]]. Never generate actual image files or invent image URLs." if allow_visual_placeholders else "\n\nFINAL VISUAL POLICY OVERRIDE: TEXT ONLY. The student did not explicitly opt in to images. Do not output image placeholders, figure markers, diagrams, graphs, or image instructions, even if the blueprint recommends them. Explain relevant ideas in text and equations. This overrides every conflicting instruction.")
         if re.search(r"^(conclusion|recommendations?)$", title.strip(), re.I):
             prompt += (
@@ -1787,6 +1818,8 @@ def pull_next():
         content = _strip_separate_end_matter_from_final_chapter(content, title, config)
         if allow_visual_placeholders and not re.match(r"^(references?|bibliography|works cited|table of contents|list of figures|list of tables)$", title.strip(), re.I):
             content = _render_ai_image_placeholders(content)
+        else:
+            content = _strip_unrequested_visual_markup(content)
         if len(content_plain_text(content).split()) < 35:
             return jsonify({"error":f"{title} returned too little usable content. Nothing was saved; please retry."}),502
         with conn.cursor() as cur:
