@@ -1069,8 +1069,7 @@ def prompt_builder():
             "topic":title, "pages":max(1,min(500,int(config.get("pages",20)))),
             "chapters":max(1,min(12,int(config.get("chapters",5)))),
             "conclusion_mode":"separate",
-            "include_images": False,
-            "use_visual_placeholders": False,
+            "include_images": bool(config.get("include_images", False)),
             "body_font_size":max(8,min(24,int(config.get("body_font_size",12)))),
             "heading1_size":max(8,min(36,int(config.get("heading1_size",14)))),
             "heading2_size":max(8,min(32,int(config.get("heading2_size",14)))),
@@ -1120,15 +1119,15 @@ Write like a professional Word term-paper, not a chatbot.
         f"Chapter count: {config['chapters']} (user-selectable flexible range: 1–12). Conclusion arrangement: separate heading after the final chapter.\n"
         f"Additional instructions: {config.get('instructions','Use formal academic writing, credible sources, and consistent citations.')}\n\n"
         f"{automatic_rules}"
-        + "\n\nIMAGE POLICY: Do not plan image-dependent discussion points, image placeholders, or image markers during automatic generation. Images are added only when the student explicitly clicks Add Image in the relevant section.\n")
+        + ("\n\nILLUSTRATION MODE: ON. In every relevant body chapter, identify only genuinely useful visual illustration opportunities. At a natural point in the explanation, insert a standalone marker on its own line using this exact syntax: [[ADD_IMAGE_HERE|MAIN LABEL|SUB-LABEL]]. MAIN LABEL is a short topic label (e.g. Vector Motion); SUB-LABEL is a concise descriptive caption for the illustration. Usually 1–3 markers per chapter, only when they add educational value. Do not invent image URLs or generate images. The student uploads the actual image after generation. Never place markers in references, bibliography, or contents pages.\n" if config.get('include_images') else "\n\nILLUSTRATION MODE: OFF. Do not create image placeholders or image markers.\n"))
     # PLAN FIRST: create the authoritative topic map before issuing the prompt code.
     # The saved plan is then reused by TOC creation and every later generation stage.
     plan_prompt=(
         "Act as a careful university academic planner. Before any writing begins, analyse the exact topic and produce a coherent, topic-specific master discussion plan. "
-        "Identify the discipline, scope, purpose and key concepts. List the essential discussion points that genuinely belong to the topic; keep them logically connected, remove unrelated/repetitive points, and explain briefly what each point must cover. Distribute all points across EXACTLY the requested number of chapters in a sensible sequence. Give each chapter a clear purpose and numbered subheadings (1.1, 1.2, 2.1, etc.); do not invent filler headings merely to reach a count. Include any relevant examples, theories, calculations, case studies, comparisons, or tables only where academically appropriate. "
+        "Identify the discipline, scope, purpose and key concepts. List the essential discussion points that genuinely belong to the topic; keep them logically connected, remove unrelated/repetitive points, and explain briefly what each point must cover. Distribute all points across EXACTLY the requested number of chapters in a sensible sequence. Give each chapter a clear purpose and numbered subheadings (1.1, 1.2, 2.1, etc.); do not invent filler headings merely to reach a count. Include any relevant examples, theories, calculations, case studies, comparisons, tables or diagrams only where academically appropriate. "
         "Also provide an ABSTRACT PLAN: because the Abstract is written before the chapters, base it ONLY on the approved topic, purpose, scope, and planned chapter discussions. Describe what the paper intends to examine and the areas it will cover. Do not claim completed findings, results, experiments, or conclusions that are not yet known. The Abstract is a PRELIMINARY PAGE and must appear before the Table of Contents in the assembled document, never at the end. "
-        "Provide a concise list of quality checks to ensure every chapter stays within the approved scope and no section contradicts the plan. Do not create image-dependent discussion points or assume that illustrations are required. Images are optional additions controlled by the student's Add Image action after a section has been generated. "
-        "Return these labelled sections: DISCIPLINE; TOPIC SCOPE AND PURPOSE; MAJOR DISCUSSION POINTS; CHAPTER ALLOCATION (with exact numbered headings and a short coverage note for each); ABSTRACT PLAN; TECHNICAL/QUANTITATIVE REQUIREMENTS; SCOPE AND CONSISTENCY CHECKS. Do not write the paper or TOC. Do not add unrelated content.\n\n"
+        "Provide a concise list of quality checks to ensure every chapter stays within the approved scope and no section contradicts the plan. Assess visual needs as REQUIRED, HELPFUL, or NOT_NEEDED, respecting any explicit instruction against visuals. Recommend only topic-specific visuals. "
+        "Return these labelled sections: DISCIPLINE; TOPIC SCOPE AND PURPOSE; MAJOR DISCUSSION POINTS; CHAPTER ALLOCATION (with exact numbered headings and a short coverage note for each); ABSTRACT PLAN; TECHNICAL/QUANTITATIVE REQUIREMENTS; VISUAL REQUIREMENT; SPECIFIC VISUALS; SCOPE AND CONSISTENCY CHECKS. Do not write the paper or TOC. Do not add unrelated content.\n\n"
         f"LOCKED TOPIC: {title}\nREQUESTED MAIN-BODY PAGES: {config['pages']}\nEXACT CHAPTER COUNT: {config['chapters']}\n"
         f"LECTURER / STUDENT INSTRUCTIONS: {config.get('instructions','None supplied')}\nSAVED WRITING AND FORMATTING RULES:\n{prompt_text}"
     )
@@ -1174,11 +1173,12 @@ def build_toc():
         if not academic_plan:
             plan_prompt=(
                 "Act as a senior university academic planner. Analyse the exact research topic, requested length, requested chapter count, discipline, and lecturer instructions BEFORE any table of contents is created. "
-                "Create a detailed, topic-specific academic blueprint. Identify the discipline and the central scope; list the essential major discussion points in a logical learning/research sequence; allocate every point to exactly the requested number of chapters; explain the purpose and expected depth of each chapter; identify the appropriate treatment for each point (conceptual explanation, theory, worked calculation, equation, worked example, comparison, table, graph, case study, or other method). "
+                "Create a detailed, topic-specific academic blueprint. Identify the discipline and the central scope; list the essential major discussion points in a logical learning/research sequence; allocate every point to exactly the requested number of chapters; explain the purpose and expected depth of each chapter; identify the appropriate treatment for each point (conceptual explanation, theory, worked calculation, equation, worked example, comparison, table, graph, technical diagram, case study, or other method). "
                 "Do not force a generic chapter pattern. For quantitative/technical topics, include correct opportunities for formulas, step-by-step calculations, units, assumptions and interpretation. Never invent numerical results or claim calculations were performed when inputs are missing. "
-                "Do not assess visual requirements, add image-dependent discussion points, or create image placeholders. A student may optionally add an illustration later by clicking Add Image inside the relevant section; the written chapter must remain complete without it. "
-                "Return a clear structured plan with: DISCIPLINE, TOPIC SCOPE, MAJOR DISCUSSION POINTS, CHAPTER ALLOCATION, TECHNICAL/QUANTITATIVE REQUIREMENTS, and QUALITY CHECKS. Do not write the paper or TOC yet. Do not add unrelated content.\n\n"
-                f"LOCKED TOPIC: {title}\nREQUESTED MAIN-BODY PAGES: {config.get('pages',20)}\nEXACT CHAPTER COUNT: {config.get('chapters',5)}\nLECTURER / STUDENT INSTRUCTIONS: {config.get('instructions','None supplied')}\nSAVED GENERATION RULES: {prompt_text}"
+                "Assess visual needs separately: classify as REQUIRED, HELPFUL, or NOT_NEEDED. REQUIRED means the topic cannot be adequately taught or explained without a visual representation (for example, a specific structure, apparatus, field pattern, process or spatial relationship); HELPFUL means it may improve understanding but prose is sufficient; NOT_NEEDED means visuals add no real value. Recommend only specific visuals and describe exactly what each should depict. "
+                "Respect explicit lecturer/institution instructions absolutely. If they prohibit images/diagrams/graphs, mark visuals NOT_NEEDED_FOR_OUTPUT and explain that the concept must instead be explained in text; never override an explicit prohibition. A student's optional image preference is not the same as a lecturer prohibition. "
+                "Return a clear structured plan with: DISCIPLINE, TOPIC SCOPE, MAJOR DISCUSSION POINTS, CHAPTER ALLOCATION, TECHNICAL/QUANTITATIVE REQUIREMENTS, VISUAL REQUIREMENT (REQUIRED/HELPFUL/NOT_NEEDED), REASONS, SPECIFIC VISUAL PLACEHOLDERS, and QUALITY CHECKS. Do not write the paper or TOC yet. Do not add unrelated content.\n\n"
+                f"LOCKED TOPIC: {title}\nREQUESTED MAIN-BODY PAGES: {config.get('pages',20)}\nEXACT CHAPTER COUNT: {config.get('chapters',5)}\nSTUDENT IMAGE PREFERENCE: {'images allowed' if config.get('include_images') else 'student selected no images'}\nLECTURER / STUDENT INSTRUCTIONS: {config.get('instructions','None supplied')}\nSAVED GENERATION RULES: {prompt_text}"
             )
             academic_plan=normalize_server_text(generate_with_groq(plan_prompt))
             if not academic_plan or len(academic_plan.split()) < 80:
@@ -1188,16 +1188,19 @@ def build_toc():
                 cur.execute("UPDATE paper_prompts SET config_json=%s::jsonb WHERE user_id=%s AND prompt_code=%s",
                             (json.dumps(config),int(uid),code))
             conn.commit()
-        # Visuals are never inserted automatically. The student adds them per section with Add Image.
-        use_visual_placeholders = False
-        prompt=("Create a complete academic TABLE OF CONTENTS for ONE coherent undergraduate research project. Use the academic blueprint below as the master plan. Include all essential points in their assigned chapters, in logical order, without adding unrelated sections. Include exactly the requested number of chapters, numbered sequentially from Chapter 1 to Chapter N. Each chapter must have a meaningful, topic-specific title and numbered subsections that map to the blueprint. Do not treat subsections as separate chapters. After the final chapter, include a standalone heading exactly 'Conclusion', then Recommendations if appropriate, References, and Appendices if relevant. Include preliminary pages in conventional order. One entry per line; no page numbers; no duplicate headings. Do not write the paper. Do not create image-only discussion points or image placeholders; visuals are optional and can be added later through the student's Add Image action.\n\n"
+        explicit_no_visuals = bool(re.search(r"\b(no|without|do not use|don't use|not permitted|prohibit(?:ed)?)\b.{0,45}\b(images?|illustrations?|diagrams?|graphs?|figures?|visuals?)\b|\b(images?|illustrations?|diagrams?|graphs?|figures?|visuals?)\b.{0,45}\b(prohibit(?:ed)?|not allowed|not permitted|forbidden)\b", str(config.get("instructions", "")), re.I))
+        visual_required = bool(re.search(r"VISUAL REQUIREMENT\s*[:=-]\s*REQUIRED\b", academic_plan, re.I)) and not explicit_no_visuals
+        # Visuals are strictly opt-in. A topic planner may recommend them, but it must
+        # never override the student's unchecked image preference or trigger a prompt.
+        use_visual_placeholders = bool(config.get("include_images")) and not explicit_no_visuals
+        prompt=("Create a complete academic TABLE OF CONTENTS for ONE coherent undergraduate research project. Use the academic blueprint below as the master plan. Include all essential points in their assigned chapters, in logical order, without adding unrelated sections. Include exactly the requested number of chapters, numbered sequentially from Chapter 1 to Chapter N. Each chapter must have a meaningful, topic-specific title and numbered subsections that map to the blueprint. Do not treat subsections as separate chapters. After the final chapter, include a standalone heading exactly 'Conclusion', then Recommendations if appropriate, References, and Appendices if relevant. Include preliminary pages in conventional order. One entry per line; no page numbers; no duplicate headings. Do not write the paper.\n\n"
                 f"LOCKED TOPIC: {title}\nEXACT CHAPTER COUNT: {config.get('chapters',5)}\nACADEMIC BLUEPRINT (AUTHORITATIVE):\n{academic_plan}\n"
-                f"Saved instructions:\n{prompt_text}\n\nFINAL IMAGE POLICY: Do not insert image placeholders, image markers, or image-dependent headings. The student may add an image manually to any section after it is generated.")
+                f"VISUAL PLACEHOLDER POLICY: {'The student explicitly enabled illustrations. Include only useful, topic-specific placeholders recommended by the blueprint. Never generate actual image files or invent image URLs.' if use_visual_placeholders else 'TEXT-ONLY MODE: The student has not enabled illustrations. Do not add image, diagram, graph, figure, or visual placeholders, even if the blueprint recommends them. Explain the ideas in words and equations instead.'}\n"
+                f"Saved instructions:\n{prompt_text}\n\nFINAL VISUAL POLICY OVERRIDE: {'Placeholders are permitted because the student explicitly opted in; add only genuinely useful ones. Do not generate actual images or URLs.' if use_visual_placeholders else 'No visual placeholders of any kind. The student did not opt in. This rule overrides every earlier suggestion in the blueprint.'}")
         toc_text=normalize_server_text(generate_with_groq(prompt))
         toc_text=_normalize_separate_end_matter_toc(toc_text)
-        config["include_images"] = False
-        config["use_visual_placeholders"] = False
-        config["visual_requirement_checked"] = False
+        config["use_visual_placeholders"] = use_visual_placeholders
+        config["visual_requirement_checked"] = True
         with conn.cursor() as cur:
             cur.execute("UPDATE paper_prompts SET config_json=%s::jsonb WHERE user_id=%s AND prompt_code=%s",
                         (json.dumps(config),int(uid),code))
@@ -1206,7 +1209,7 @@ def build_toc():
             cur.execute("INSERT INTO paper_tocs (user_id,prompt_code,toc_code,toc_text,sections_json) VALUES (%s,%s,%s,%s,%s::jsonb)",
                         (int(uid),code,toc_code,toc_text,json.dumps(sections)))
         conn.commit()
-        return jsonify({"message":"Academic plan completed and table of contents created and saved.","toc_code":toc_code,"toc":toc_text,"sections":sections,"academic_plan":academic_plan,"visual_requirement":"optional_user_controlled","visual_placeholders_enabled":False,"updated":False}),201
+        return jsonify({"message":"Academic plan completed and table of contents created and saved.","toc_code":toc_code,"toc":toc_text,"sections":sections,"academic_plan":academic_plan,"visual_requirement":"required" if visual_required else ("helpful" if re.search(r"VISUAL REQUIREMENT\s*[:=-]\s*HELPFUL\b",academic_plan,re.I) else "not_needed"),"visual_placeholders_enabled":use_visual_placeholders,"updated":False}),201
     except Exception as e:
         _safe_rollback(conn)
         logger.exception("TOC creation failed")
@@ -1278,9 +1281,6 @@ def pull_next():
             project=cur.fetchone()
         if not project: return jsonify({"error":"Saved paper not found in your account."}),404
         _,pc,tc,current_index,prompt_text,config,toc_text,sections=project
-        config = config or {}
-        config["include_images"] = False
-        config["use_visual_placeholders"] = False
         sections=sections or []
         if action == "edit_toc":
             incoming=str(data.get("content",""))
@@ -1657,14 +1657,22 @@ def pull_next():
         previous_context = _build_document_continuity_context(
             previous_rows, title, max_chars=7600 if re.search(r"conclusion|recommendations?", title, re.I) else 5600
         )
-        chapter_positions = [i + 1 for i, section in enumerate(sections)
-                             if _chapter_number(str(section.get("title") or "")) is not None]
-        last_chapter_position = max(chapter_positions) if chapter_positions else 0
-        is_post_chapter_section = (_chapter_number(title) is None and last_chapter_position > 0
-                                   and next_index > last_chapter_position)
-        full_chapters_context = _build_full_completed_chapters_context(previous_rows) if is_post_chapter_section else ""
-        if is_post_chapter_section and not full_chapters_context:
-            return jsonify({"error":"The final section cannot be generated because no completed chapters were found. Generate the chapters first; nothing was saved."}),409
+        # Supply the actual saved text as well as the compact continuity map. This lets
+        # Groq refer back to established definitions, arguments and evidence without
+        # ever returning the previous chapters to the user as part of this Pull Next.
+        previous_document_parts = []
+        for saved_title, saved_content in previous_rows:
+            saved_plain = content_plain_text(saved_content or "").strip()
+            if saved_plain:
+                previous_document_parts.append(f"SAVED SECTION: {saved_title}\n{saved_plain}")
+        previous_document = "\n\n".join(previous_document_parts)
+        max_previous_chars = 24000
+        if len(previous_document) > max_previous_chars:
+            # Preserve the opening and the most recent material when very long papers
+            # exceed the model context budget; the cumulative map still covers all sections.
+            first_part = previous_document_parts[0] if previous_document_parts else ""
+            tail_budget = max(0, max_previous_chars - len(first_part) - 100)
+            previous_document = first_part + "\n\n[Middle content shortened; see the cumulative continuity map above.]\n\n" + previous_document[-tail_budget:]
         project_topic = str(config.get("topic") or "").strip()
         chapter_toc_text = _chapter_toc_block(toc_text, title)
         page_budget = None if re.match(r"^(conclusion|recommendations?|references?|bibliography|appendices?)$", title.strip(), re.I) else _chapter_page_budget(config, title, sections)
@@ -1689,6 +1697,7 @@ def pull_next():
             f"LOCKED RESEARCH TOPIC: {project_topic}. Every paragraph, example, method, finding, and recommendation must directly serve this exact topic. "
             "Do not change the research subject, introduce a second project, or drift into an adjacent topic. Use prior chapter context to maintain continuity, but do not repeat its wording. "
             f"PRIOR GENERATED CONTEXT (continuity reference only):\n{previous_context}\n\n"
+            f"SAVED WORKING DOCUMENT (actual text of previously completed sections; use it to avoid repetition and preserve continuity, but do not reproduce it in the new response):\n{previous_document or '[No previous body sections yet; Chapter One starts the paper.]'}\n\n"
             f"Apply ALL automatic Tempaper rules in the saved prompt. Current role: {chapter_role}. {budget_note}"
             "Use the saved TOC as the authoritative heading checklist: include every relevant subsection for this chapter in the exact order and preserve its wording. "
             "Finish each subsection before starting the next. Identify whether each subsection needs explanation, list, example, comparison, calculation/solution, or a combination. "
@@ -1698,9 +1707,8 @@ def pull_next():
             "Keep the chapter substantive and informative; do not pad with repetition. Use academic tone, critical reasoning and credible citations from provided research notes. Do not add a new TOC or fabricate page numbers or sources.\n\n"
             f"Original saved instructions (mandatory on every pull):\n{prompt_text}\n\nMASTER ACADEMIC BLUEPRINT (follow consistently; do not introduce unplanned topics):\n{config.get('academic_plan','')}\n\nAuthoritative TOC block for THIS section only:\n{chapter_toc_text}\n\nSection {next_index} of {len(sections)}. Write this section only."
         )
-        prompt += ("\n\nFINAL IMAGE POLICY OVERRIDE: Do not insert image placeholders, image markers, image-only discussion points, or instructions that a section must contain an image. Explain the relevant ideas clearly in text, equations, tables, or examples as appropriate. The student can add an optional image manually by clicking Add Image after this section is generated.")
-        if is_post_chapter_section:
-            prompt += ("\n\nPOST-CHAPTER FULL-SOURCE REQUIREMENT: Read the COMPLETE GENERATED CHAPTERS supplied below, not merely the continuity summary. Base this section on the actual chapter content, evidence, terminology, objectives, arguments, results and citations. Preserve the paper's existing scope and do not introduce unsupported claims.\n\n" + full_chapters_context)
+        allow_visual_placeholders = bool(config.get("include_images", False)) and bool(config.get("use_visual_placeholders", config.get("include_images", False)))
+        prompt += ("\n\nFINAL VISUAL POLICY OVERRIDE: The student explicitly opted in to illustrations. Insert only useful, topic-specific placeholders from the approved blueprint, using [[ADD_IMAGE_HERE|MAIN LABEL|DESCRIPTIVE CAPTION]]. Never generate actual image files or invent image URLs." if allow_visual_placeholders else "\n\nFINAL VISUAL POLICY OVERRIDE: TEXT ONLY. The student did not explicitly opt in to images. Do not output image placeholders, figure markers, diagrams, graphs, or image instructions, even if the blueprint recommends them. Explain relevant ideas in text and equations. This overrides every conflicting instruction.")
         if re.search(r"^(conclusion|recommendations?)$", title.strip(), re.I):
             prompt += (
                 "\n\nWHOLE-PAPER SYNTHESIS REQUIREMENT: This is a separate end section for the complete paper. "
@@ -1724,12 +1732,13 @@ def pull_next():
                        "Return real reference entries; never return only a heading or a blank page.")
         # Synthesis sections must be grounded in the chapters already generated and saved.
         # A fresh web search at this stage can introduce unrelated claims and recommendations.
-        if is_post_chapter_section:
+        if re.fullmatch(r"(?:conclusion|recommendations?)", title.strip(), re.I):
             research, sources = "", []
-            if re.match(r"^(references?|bibliography|works cited)$", title.strip(), re.I):
-                prompt += ("\n\nREFERENCE COMPILATION FROM THE COMPLETED CHAPTERS: Extract every distinct in-text citation and source actually cited in the full chapters above. Compile one deduplicated reference list in the requested citation style. Use only bibliographic details that are present in the chapter text or saved research/source notes. Never guess missing authors, dates, titles, journal details, page ranges, DOIs or URLs. If a citation does not contain enough information to identify its source accurately, list it under a short 'Source details requiring verification' note instead of fabricating a reference.")
+        else:
+            research, sources = search_tavily(f"{project_topic} scholarly sources references {title}")
+            research = (research or "")[:4000]
         if re.fullmatch(r"recommendations?", title.strip(), re.I):
-            raw_content = generate_with_groq(prompt, research, max_prompt_chars=(max(150000, len(prompt) + 5000) if is_post_chapter_section else 9000))
+            raw_content = generate_with_groq(prompt, research)
             # Detect the defect before any normalizer can hide the original token-by-token echoes.
             echo_detected = _has_progressive_echo(raw_content)
             if echo_detected:
@@ -1739,12 +1748,12 @@ def pull_next():
                     "Each item must be a full paragraph. Never repeat a sentence as it grows, output partial phrases, or include intermediate text snapshots. "
                     "Base every item only on the completed chapters.\n\n" + prompt
                 )
-                raw_content = generate_with_groq(retry_prompt, "", max_prompt_chars=(max(150000, len(retry_prompt) + 5000) if is_post_chapter_section else 9000))
+                raw_content = generate_with_groq(retry_prompt, "")
                 if _has_progressive_echo(raw_content):
                     return jsonify({"error":"Recommendations contained repeated partial text and were not saved. Please retry generation; your completed chapters remain safe."}),502
             content = _dedupe_repeated_headings(remove_duplicate_sections(raw_content))
         else:
-            content=_dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(prompt,research,max_prompt_chars=(max(150000, len(prompt) + 5000) if is_post_chapter_section else 9000))))
+            content=_dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(prompt,research)))
         if _chapter_number(title) is not None:
             topic_issues = _topic_alignment_issues(content, project_topic)
             if topic_issues:
@@ -1761,7 +1770,7 @@ def pull_next():
             ref_lines = [ln.strip() for ln in content_plain_text(content).splitlines() if ln.strip()]
             if len(ref_lines) < 2 or len(content_plain_text(content).split()) < 45:
                 retry_prompt = prompt + "\n\nCRITICAL: Return actual formatted reference entries, not a heading or blank page. Include only sources genuinely cited/used in this paper; never fabricate authors, titles, journals, DOIs, or URLs. If no verifiable sources are available, state that clearly rather than returning an empty page."
-                content = _dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(retry_prompt, research,max_prompt_chars=(max(150000, len(retry_prompt) + 5000) if is_post_chapter_section else 9000))))
+                content = _dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(retry_prompt, research)))
             ref_lines = [ln.strip() for ln in content_plain_text(content).splitlines() if ln.strip()]
             if len(ref_lines) < 2 or len(content_plain_text(content).split()) < 35:
                 return jsonify({"error":"References were not generated with usable entries. Nothing was saved; try Pull Next again after checking the research/source settings."}),502
@@ -1776,13 +1785,19 @@ def pull_next():
             if post_repair_topic_issues:
                 return jsonify({"error":"The repaired chapter no longer matches the approved project topic. Nothing was saved.", "checks":post_repair_topic_issues}),502
         content = _strip_separate_end_matter_from_final_chapter(content, title, config)
-        content = re.sub(r"^\s*\[\[ADD_IMAGE_HERE\|[^|\]]{1,100}\|[^\]]{1,240}\]\]\s*$", "", content, flags=re.I | re.M)
-        content = re.sub(r"\n{3,}", "\n\n", content).strip()
+        if allow_visual_placeholders and not re.match(r"^(references?|bibliography|works cited|table of contents|list of figures|list of tables)$", title.strip(), re.I):
+            content = _render_ai_image_placeholders(content)
         if len(content_plain_text(content).split()) < 35:
             return jsonify({"error":f"{title} returned too little usable content. Nothing was saved; please retry."}),502
         with conn.cursor() as cur:
             cur.execute("INSERT INTO paper_sections (project_id,order_no,section_key,section_title,content_text,word_count) VALUES (%s,%s,%s,%s,%s,%s)",(int(pid),next_index,key,title,content,len(content_plain_text(content).split())))
-            cur.execute("UPDATE paper_projects SET current_index=%s,updated_at=CURRENT_TIMESTAMP WHERE id=%s",(next_index,int(pid)))
+            cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s ORDER BY order_no", (int(pid),))
+            working_rows = cur.fetchall()
+            working_document = "\n\n".join(
+                (f"# {row_title}\n\n{content_plain_text(row_content)}" if row_title else content_plain_text(row_content))
+                for row_title, row_content in working_rows
+            )
+            cur.execute("UPDATE paper_projects SET current_index=%s,merged_content=%s,updated_at=CURRENT_TIMESTAMP WHERE id=%s",(next_index,working_document,int(pid)))
             cur.execute("UPDATE paper_tocs SET updated_at=CURRENT_TIMESTAMP WHERE toc_code=%s",(tc,))
         conn.commit()
         resp = {"message":f"{title} generated.","title":title,"result":content,"order_no":next_index,"current_index":next_index,
@@ -2480,7 +2495,7 @@ def _bound_groq_prompt(prompt, max_chars=9000):
     )
 
 
-def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override=None, max_prompt_chars=9000):
+def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override=None):
     if not _groq_clients:
         raise RuntimeError("GROQ_API_KEY missing - get free key at console.groq.com")
 
@@ -2522,7 +2537,7 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
         "Do not claim that interviews, surveys, observations, experiments or statistical results occurred unless they are documented in supplied research material.\n\n"
     )
     combined_body = f"{context_text}\n\n{prompt}" if context_text else str(prompt or "")
-    final_prompt = _bound_groq_prompt(global_voice_rules + combined_body, max_chars=max_prompt_chars)
+    final_prompt = _bound_groq_prompt(global_voice_rules + combined_body)
 
     response = _groq_chat_create(
         model=GROQ_MODEL,
@@ -2762,25 +2777,6 @@ def _build_document_continuity_context(section_rows, next_title, max_chars=5600)
         "claim that an ungenerated chapter exists, or contradict these sections. Build the next section from this map.\n\n"
         + joined
     )[:max_chars + 650]
-
-
-def _build_full_completed_chapters_context(section_rows):
-    """Return the complete text of every generated numbered chapter for end-matter synthesis."""
-    blocks = []
-    for section_title, section_content in section_rows or []:
-        if _chapter_number(section_title) is None:
-            continue
-        plain = content_plain_text(section_content or "").strip()
-        if plain:
-            blocks.append(f"\n\n===== COMPLETE SOURCE: {section_title} =====\n{plain}")
-    if not blocks:
-        return ""
-    return (
-        "COMPLETE GENERATED CHAPTERS — READ THESE FULL CHAPTERS BEFORE WRITING ANY POST-CHAPTER SECTION. "
-        "These are the actual saved chapter contents, not summaries. Use them as the authoritative evidence base. "
-        "Do not invent findings, sources, statistics, methods, or recommendations.\n"
-        + "".join(blocks)
-    )
 
 
 def _chapter_continuity_summary(text, max_chars=900):
