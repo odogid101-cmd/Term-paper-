@@ -439,17 +439,6 @@ def init_workflow_db():
                 content_text TEXT NOT NULL, word_count INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE(project_id,order_no))""")
-            # Keep research sources collected from every generated section in one project-level ledger.
-            cur.execute("""CREATE TABLE IF NOT EXISTS paper_project_sources (
-                id SERIAL PRIMARY KEY,
-                project_id INTEGER NOT NULL REFERENCES paper_projects(id) ON DELETE CASCADE,
-                source_url TEXT NOT NULL,
-                source_title TEXT NOT NULL DEFAULT '',
-                source_content TEXT NOT NULL DEFAULT '',
-                published_date TEXT NOT NULL DEFAULT '',
-                source_query TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE(project_id, source_url))""")
             # Backward-compatible migrations for merge and final-document editing.
             cur.execute("ALTER TABLE paper_projects ADD COLUMN IF NOT EXISTS merged BOOLEAN NOT NULL DEFAULT FALSE")
             cur.execute("ALTER TABLE paper_projects ADD COLUMN IF NOT EXISTS merged_content TEXT")
@@ -1000,184 +989,6 @@ def _chapter_toc_block(toc_text, chapter_title):
     return "\n".join(selected).strip() or str(toc_text or "")
 
 
-
-def _normalize_toc_subheading_numbers(toc_text, requested_chapters=5):
-    """Number every chapter subheading sequentially (1.1, 1.2; 2.1, 2.2...).
-
-    This normalizes the TOC outline only. Live page numbers continue to be calculated
-    later by the dashboard from the actual rendered chapter pages.
-    """
-    requested = max(1, min(12, int(requested_chapters or 5)))
-    output = []
-    active_chapter = None
-    counters = {}
-    end_matter = re.compile(r"^(conclusion|conclusions|recommendations?|references?|bibliography|works cited|appendices|appendix)\b", re.I)
-    preliminary = re.compile(r"^(cover page|title page|certification|approval|declaration|dedication|acknowledgements?|abstract|table of contents|list of (?:figures|tables|abbreviations|symbols))\b", re.I)
-
-    for raw in str(toc_text or "").splitlines():
-        original = raw.rstrip()
-        line = original.strip()
-        if not line:
-            output.append("")
-            continue
-        line = re.sub(r"^\s*#{1,6}\s*", "", line)
-        line = re.sub(r"^\s*(?:[-*+]\s+)", "", line)
-        # Keep a page leader/page value intact if an edited TOC already contains one.
-        page_match = re.search(r"\s*((?:\.{2,}|…+)\s*[ivxlcdm\d]+)\s*$", line, re.I)
-        page_suffix = page_match.group(1) if page_match else ""
-        if page_suffix:
-            line = line[:page_match.start()].rstrip()
-
-        chapter_no = _chapter_number(line)
-        if chapter_no is not None and 1 <= chapter_no <= requested and not re.match(r"^\s*\d+\.\d+\b", line):
-            active_chapter = chapter_no
-            counters.setdefault(chapter_no, 0)
-            output.append(line + (f"  {page_suffix}" if page_suffix else ""))
-            continue
-
-        bare = re.sub(r"^\s*\d+(?:\.\d+)*[.)]?\s*", "", line).strip()
-        if end_matter.match(bare):
-            active_chapter = None
-            output.append(bare + (f"  {page_suffix}" if page_suffix else ""))
-            continue
-        if preliminary.match(bare) and active_chapter is None:
-            output.append(bare + (f"  {page_suffix}" if page_suffix else ""))
-            continue
-        if active_chapter is None:
-            output.append(line + (f"  {page_suffix}" if page_suffix else ""))
-            continue
-
-        # Any line inside a chapter block is a subsection candidate. Strip old or
-        # incomplete numbering and rebuild it from the active chapter's sequence.
-        heading = re.sub(r"^\s*\d+(?:\.\d+)*[.)]?\s*", "", line).strip()
-        heading = re.sub(r"^\s*(?:[-*+]\s+)", "", heading).strip()
-        if not heading:
-            continue
-        counters[active_chapter] = counters.get(active_chapter, 0) + 1
-        number = f"{active_chapter}.{counters[active_chapter]}"
-        output.append(f"{number} {heading}" + (f"  {page_suffix}" if page_suffix else ""))
-
-    return "\n".join(output).strip()
-
-
-def search_tavily_records(query):
-    """Return research snippets and structured source metadata for project-level saving."""
-    if not TAVILY_API_KEY:
-        return "", []
-    try:
-        response = requests.post(
-            "https://api.tavily.com/search",
-            json={"api_key": TAVILY_API_KEY, "query": query, "search_depth": "advanced", "max_results": 5},
-            timeout=10,
-        )
-        if response.status_code == 200:
-            results = response.json().get("results", [])
-            records = []
-            snippets = []
-            for item in results:
-                content = str(item.get("content") or "").strip()
-                url = str(item.get("url") or "").strip()
-                if content:
-                    snippets.append(content)
-                if url:
-                    records.append({
-                        "url": url,
-                        "title": str(item.get("title") or "").strip(),
-                        "content": content,
-                        "published_date": str(item.get("published_date") or "").strip(),
-                    })
-            return "\n\n".join(snippets), records
-    except Exception as exc:
-        logger.warning("Tavily structured search failed: %s", exc)
-    return "", []
-
-
-def _save_project_sources(conn, project_id, source_records, source_query=""):
-    """Upsert source URLs and the best available metadata without duplicating a URL."""
-    if not source_records:
-        return
-    with conn.cursor() as cur:
-        for source in source_records:
-            url = str(source.get("url") or "").strip()
-            if not re.match(r"^https?://", url, re.I):
-                continue
-            cur.execute(
-                """INSERT INTO paper_project_sources
-                   (project_id,source_url,source_title,source_content,published_date,source_query)
-                   VALUES (%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT (project_id,source_url) DO UPDATE SET
-                     source_title=CASE WHEN EXCLUDED.source_title<>'' THEN EXCLUDED.source_title ELSE paper_project_sources.source_title END,
-                     source_content=CASE WHEN EXCLUDED.source_content<>'' THEN EXCLUDED.source_content ELSE paper_project_sources.source_content END,
-                     published_date=CASE WHEN EXCLUDED.published_date<>'' THEN EXCLUDED.published_date ELSE paper_project_sources.published_date END,
-                     source_query=CASE WHEN EXCLUDED.source_query<>'' THEN EXCLUDED.source_query ELSE paper_project_sources.source_query END""",
-                (int(project_id), url, str(source.get("title") or ""), str(source.get("content") or ""),
-                 str(source.get("published_date") or ""), str(source_query or "")),
-            )
-
-
-def _project_source_context(conn, project_id, chapter_rows=None, max_chars=16000):
-    """Collect saved source metadata plus URLs explicitly cited in generated chapters."""
-    records = []
-    with conn.cursor() as cur:
-        cur.execute("SELECT source_title,source_url,source_content,published_date FROM paper_project_sources WHERE project_id=%s ORDER BY created_at,id", (int(project_id),))
-        rows = cur.fetchall()
-    seen = set()
-    for title, url, content, published in rows:
-        url = str(url or "").strip()
-        if not url or url in seen:
-            continue
-        seen.add(url)
-        records.append({"title": str(title or "").strip(), "url": url, "content": str(content or "").strip(), "published": str(published or "").strip()})
-    for row in (chapter_rows or []):
-        body = content_plain_text(row[1] if len(row) > 1 else "")
-        for url in re.findall(r"https?://[^\s)\]>]+", body):
-            url = url.rstrip(".,;:)")
-            if url not in seen:
-                seen.add(url)
-                records.append({"title": "", "url": url, "content": "", "published": ""})
-    if not records:
-        return "No source records or explicit source URLs have been saved for this project. Do not invent bibliographic details."
-    blocks = []
-    for index, record in enumerate(records, 1):
-        block = [f"SOURCE {index}", f"Title: {record['title'] or '[Not supplied by source search]'}", f"URL: {record['url']}"]
-        if record["published"]:
-            block.append(f"Published date: {record['published']}")
-        if record["content"]:
-            block.append(f"Search snippet: {record['content'][:650]}")
-        blocks.append("\n".join(block))
-    return "\n\n".join(blocks)[:max_chars]
-
-
-def _generate_whole_paper_synthesis(section_rows, topic, toc_text, prompt_text):
-    """Read the actual saved chapter bodies and produce grounded synthesis notes for Conclusion."""
-    chapter_blocks = []
-    for section_title, section_content in (section_rows or []):
-        if _chapter_number(section_title) is None:
-            continue
-        body = content_plain_text(section_content or "").strip()
-        if not body:
-            continue
-        # Preserve the actual discussion, including middle subsections, within a generous budget.
-        chapter_blocks.append(f"ACTUAL GENERATED CONTENT — {section_title}\n{body[:10500]}")
-    if not chapter_blocks:
-        return "No completed chapter body was available. Do not pretend that missing chapters were read."
-    document_text = "\n\n".join(chapter_blocks)[:42000]
-    synthesis_prompt = (
-        "Read the actual generated undergraduate term-paper chapters below. Prepare a factual synthesis brief for the final Conclusion. "
-        "Identify the paper's actual scope, the main point of each chapter, the important explanations or results established, "
-        "how the chapters connect, and how the actual discussion addresses the stated objectives. Distinguish established facts from "
-        "examples or general explanations. Do not add new evidence, sources, findings, data, claims, or chapters. If the document "
-        "does not establish a finding, do not invent one. Return a compact but sufficiently detailed synthesis brief, organised by chapter and then overall themes.\n\n"
-        f"LOCKED TOPIC: {topic}\n\nSAVED PROMPT AND OBJECTIVES:\n{prompt_text[:5000]}\n\nAPPROVED TOC:\n{toc_text[:5000]}\n\n"
-        f"FULL GENERATED CHAPTER TEXT (source of truth):\n{document_text}"
-    )
-    try:
-        return normalize_server_text(generate_with_groq(synthesis_prompt, max_tokens=1900))
-    except Exception as exc:
-        logger.warning("Whole-paper synthesis brief failed; using saved chapter text summaries: %s", exc)
-        return "\n\n".join(chapter_blocks)[:12000]
-
-
 def _section_items(toc_text, config):
     """Create one generation unit per chapter plus separately generated end matter.
 
@@ -1285,10 +1096,8 @@ LIST EXPLANATION RULE: when the prose introduces a list as types, factors, cause
 Simple lists use plain 1, 2, 3 numbering, not bold. Nested lists use bold A. and B. labels with explanations only where a parent point has distinct types; at most one nested A/B list in any chapter. Do not add lists merely to satisfy a count if they make the discussion unnatural; preserve the closest applicable pattern and academic relevance.
 COVER PAGE: include the topic in a prominent centered bold heading and all available metadata below. For every missing item, print a clear blank line such as ____________________, never invent personal/institution/course details.
 PRELIMINARY PAGES: arrange each page heading centered and bold; body paragraphs justified. Use conventional academic order where appropriate: cover/title page, certification/approval, declaration, dedication, acknowledgements, abstract, table of contents, list of tables/figures/abbreviations if relevant. Cover page has no visible page number; preliminary pages use lower-case Roman numerals; main chapters use Arabic numerals. Keep preliminary headings centered and bold, and body paragraphs justified.
-TABLE OF CONTENTS: include preliminary items, every chapter and its numbered subheadings, conclusion/recommendations, references and appendices when relevant. Every chapter subsection must carry the correct decimal number (1.1, 1.2; 2.1, 2.2, etc.) and appear under its parent chapter. Do not invent page numbers in generated prose. The dashboard obtains page numbers from the actual rendered chapter pages and synchronizes them after generation or edits; preserve the saved TOC code and entry order while updating only page values supported by the live page map.
-CONCLUSION: write a genuine summary of the complete paper after reading the actual generated chapter content. Cover the main ideas and arguments from every chapter, show how the discussion fits together, and explain how the paper has addressed its stated objectives. Use only points actually discussed in the paper. Do not produce a generic topic essay, repeat the introduction, add new arguments, or claim unsupported findings. Write naturally in a clear undergraduate voice.
-REFERENCES: retain the source title, URL and other bibliographic details as soon as each source is used during generation. At the end, compile one unified reference list from sources actually cited or relied on throughout the complete paper. Follow the requested citation style consistently, remove duplicate entries, and never invent missing authors, dates, journal details, DOIs or URLs. Do not split the final list by chapter.
-APPENDICES: include only useful supplementary material that supports or is directly referred to in the actual paper. Do not write a preview of what an appendix will discuss. Do not invent questionnaires, raw data, results, tables or documents that were not supplied or established in the work. Use clear labels (Appendix A, Appendix B) only when there is more than one genuine item.
+TABLE OF CONTENTS: include preliminary items, every chapter and its subheadings, conclusion/recommendations, references and appendices when relevant. Do not invent page numbers in generated prose. The app will recalculate TOC page numbers from the current rendered/paginated document after each Pull Next or edit/regeneration; preserve TOC entry wording and update matching page values rather than creating a new TOC code.
+MASTER PLAN LOCK: The AUTHORITATIVE MASTER DISCUSSION PLAN saved with the prompt code is the single source of truth. Follow its topic scope, chapter allocation, exact numbered headings, and discussion points throughout every Pull Next. Do not replace the plan, change the chapter sequence, omit a required point, add unrelated points, or duplicate material under another heading. Before accepting each generated section, check it against the assigned chapter and subheading coverage note. If the TOC and plan wording differ slightly, preserve the approved TOC heading text while keeping the underlying plan scope. Any transition at the end of a chapter must accurately preview the next chapter's actual approved subject, not a generic or unrelated topic. The Abstract is an advance summary based on the plan; the Conclusion and Recommendations must instead be based on the completed chapters.
 ACADEMIC QUALITY: Maintain accurate university-level content and enough depth for the requested page target, but use a natural undergraduate academic voice. Explain the topic clearly without sounding like an encyclopedia or textbook. Vary sentence length and paragraph structure; use straightforward transitions. Choose a structure that fits each subsection instead of repeating a fixed definition-formula-example-limitations pattern. Avoid re-explaining the same point and do not add a limitations paragraph unless it is useful. Use selective historical background and practical examples. Never invent personal experiences, experiments, sources, quotations, data, findings, or claims. Keep dedication, declaration, and acknowledgements brief and plain. Each next pull must follow these rules, the saved TOC, and the current chapter's role.
 
 DOCUMENT QUALITY (ALWAYS):
@@ -1311,14 +1120,33 @@ Write like a professional Word term-paper, not a chatbot.
         f"Additional instructions: {config.get('instructions','Use formal academic writing, credible sources, and consistent citations.')}\n\n"
         f"{automatic_rules}"
         + ("\n\nILLUSTRATION MODE: ON. In every relevant body chapter, identify only genuinely useful visual illustration opportunities. At a natural point in the explanation, insert a standalone marker on its own line using this exact syntax: [[ADD_IMAGE_HERE|MAIN LABEL|SUB-LABEL]]. MAIN LABEL is a short topic label (e.g. Vector Motion); SUB-LABEL is a concise descriptive caption for the illustration. Usually 1–3 markers per chapter, only when they add educational value. Do not invent image URLs or generate images. The student uploads the actual image after generation. Never place markers in references, bibliography, or contents pages.\n" if config.get('include_images') else "\n\nILLUSTRATION MODE: OFF. Do not create image placeholders or image markers.\n"))
+    # PLAN FIRST: create the authoritative topic map before issuing the prompt code.
+    # The saved plan is then reused by TOC creation and every later generation stage.
+    plan_prompt=(
+        "Act as a careful university academic planner. Before any writing begins, analyse the exact topic and produce a coherent, topic-specific master discussion plan. "
+        "Identify the discipline, scope, purpose and key concepts. List the essential discussion points that genuinely belong to the topic; keep them logically connected, remove unrelated/repetitive points, and explain briefly what each point must cover. Distribute all points across EXACTLY the requested number of chapters in a sensible sequence. Give each chapter a clear purpose and numbered subheadings (1.1, 1.2, 2.1, etc.); do not invent filler headings merely to reach a count. Include any relevant examples, theories, calculations, case studies, comparisons, tables or diagrams only where academically appropriate. "
+        "Also provide an ABSTRACT PLAN: because the Abstract is written before the chapters, base it ONLY on the approved topic, purpose, scope, and planned chapter discussions. Describe what the paper intends to examine and the areas it will cover. Do not claim completed findings, results, experiments, or conclusions that are not yet known. The Abstract is a PRELIMINARY PAGE and must appear before the Table of Contents in the assembled document, never at the end. "
+        "Provide a concise list of quality checks to ensure every chapter stays within the approved scope and no section contradicts the plan. Assess visual needs as REQUIRED, HELPFUL, or NOT_NEEDED, respecting any explicit instruction against visuals. Recommend only topic-specific visuals. "
+        "Return these labelled sections: DISCIPLINE; TOPIC SCOPE AND PURPOSE; MAJOR DISCUSSION POINTS; CHAPTER ALLOCATION (with exact numbered headings and a short coverage note for each); ABSTRACT PLAN; TECHNICAL/QUANTITATIVE REQUIREMENTS; VISUAL REQUIREMENT; SPECIFIC VISUALS; SCOPE AND CONSISTENCY CHECKS. Do not write the paper or TOC. Do not add unrelated content.\n\n"
+        f"LOCKED TOPIC: {title}\nREQUESTED MAIN-BODY PAGES: {config['pages']}\nEXACT CHAPTER COUNT: {config['chapters']}\n"
+        f"LECTURER / STUDENT INSTRUCTIONS: {config.get('instructions','None supplied')}\nSAVED WRITING AND FORMATTING RULES:\n{prompt_text}"
+    )
     conn=None
     try:
+        academic_plan=normalize_server_text(generate_with_groq(plan_prompt))
+        if not academic_plan or len(academic_plan.split()) < 100:
+            return jsonify({"error":"The topic-planning stage returned an incomplete plan. No prompt code was created; please try again."}),502
+        config["academic_plan"] = academic_plan
+        config["plan_version"] = 2
+        # Keep the master plan inside the saved prompt as well as structured config.
+        prompt_text += "\n\nAUTHORITATIVE MASTER DISCUSSION PLAN (created BEFORE this prompt code; follow exactly):\n" + academic_plan
+        conn=None
         conn=get_db(); code=_new_short_code(conn,"paper_prompts","prompt_code")
         with conn.cursor() as cur:
             cur.execute("INSERT INTO paper_prompts (user_id,prompt_code,title,config_json,prompt_text) VALUES (%s,%s,%s,%s::jsonb,%s)",
                         (int(uid),code,title,json.dumps(config),prompt_text))
         conn.commit()
-        return jsonify({"message":"Prompt saved to your account.","prompt_code":code,"title":title,"prompt_text":prompt_text}),201
+        return jsonify({"message":"Topic analysed and master plan saved before prompt-code creation.","prompt_code":code,"title":title,"prompt_text":prompt_text,"academic_plan":academic_plan}),201
     except Exception as e:
         _safe_rollback(conn)
         logger.exception("Prompt save failed")
@@ -1345,7 +1173,7 @@ def build_toc():
         if not academic_plan:
             plan_prompt=(
                 "Act as a senior university academic planner. Analyse the exact research topic, requested length, requested chapter count, discipline, and lecturer instructions BEFORE any table of contents is created. "
-                "Create a detailed, topic-specific academic blueprint. Identify the discipline and central scope; first list all essential major discussion points in a logical sequence, then distribute every point across exactly the requested number of chapters. Distribution may be uneven when that is more natural (for example, seven points across two chapters may be three in Chapter One and four in Chapter Two). Keep related points together and do not force equal chapter sizes. Explain each chapter purpose and expected depth; identify the appropriate treatment for each point (conceptual explanation, theory, worked calculation, equation, worked example, comparison, table, graph, technical diagram, case study, or other method). "
+                "Create a detailed, topic-specific academic blueprint. Identify the discipline and the central scope; list the essential major discussion points in a logical learning/research sequence; allocate every point to exactly the requested number of chapters; explain the purpose and expected depth of each chapter; identify the appropriate treatment for each point (conceptual explanation, theory, worked calculation, equation, worked example, comparison, table, graph, technical diagram, case study, or other method). "
                 "Do not force a generic chapter pattern. For quantitative/technical topics, include correct opportunities for formulas, step-by-step calculations, units, assumptions and interpretation. Never invent numerical results or claim calculations were performed when inputs are missing. "
                 "Assess visual needs separately: classify as REQUIRED, HELPFUL, or NOT_NEEDED. REQUIRED means the topic cannot be adequately taught or explained without a visual representation (for example, a specific structure, apparatus, field pattern, process or spatial relationship); HELPFUL means it may improve understanding but prose is sufficient; NOT_NEEDED means visuals add no real value. Recommend only specific visuals and describe exactly what each should depict. "
                 "Respect explicit lecturer/institution instructions absolutely. If they prohibit images/diagrams/graphs, mark visuals NOT_NEEDED_FOR_OUTPUT and explain that the concept must instead be explained in text; never override an explicit prohibition. A student's optional image preference is not the same as a lecturer prohibition. "
@@ -1362,18 +1190,15 @@ def build_toc():
             conn.commit()
         explicit_no_visuals = bool(re.search(r"\b(no|without|do not use|don't use|not permitted|prohibit(?:ed)?)\b.{0,45}\b(images?|illustrations?|diagrams?|graphs?|figures?|visuals?)\b|\b(images?|illustrations?|diagrams?|graphs?|figures?|visuals?)\b.{0,45}\b(prohibit(?:ed)?|not allowed|not permitted|forbidden)\b", str(config.get("instructions", "")), re.I))
         visual_required = bool(re.search(r"VISUAL REQUIREMENT\s*[:=-]\s*REQUIRED\b", academic_plan, re.I)) and not explicit_no_visuals
-        if visual_required and not config.get("include_images") and not data.get("confirm_required_images"):
-            return jsonify({"needs_image_confirmation":True,"image_requirement":"required",
-                            "message":"This topic has been assessed as requiring visual material for a complete academic explanation.",
-                            "reason":academic_plan[:4500],"prompt_code":code}),409
-        use_visual_placeholders = (bool(config.get("include_images")) or (visual_required and bool(data.get("confirm_required_images")))) and not explicit_no_visuals
-        prompt=("Create a complete academic TABLE OF CONTENTS for ONE coherent undergraduate research project. Use the academic blueprint below as the master plan. Include all essential points in their assigned chapters, in logical order, without adding unrelated sections. Include exactly the requested number of chapters, numbered sequentially from Chapter 1 to Chapter N. Each chapter must have a meaningful, topic-specific title. Every discussion point assigned to a chapter must appear as a subsection under that chapter, numbered consecutively in decimal form: Chapter One uses 1.1, 1.2, 1.3; Chapter Two uses 2.1, 2.2, 2.3, and so on. Never leave a discussion subsection unnumbered, never restart numbering within a chapter, and never number subsections as separate chapters. Preserve the blueprint's logical distribution even when chapters have different subsection counts. After the final chapter, include a standalone heading exactly 'Conclusion', then Recommendations if appropriate, References, and Appendices only when the actual topic requires supporting supplementary material. Include preliminary pages in conventional order. One entry per line; no page numbers; no duplicate headings. Do not write the paper.\n\n"
+        # Visuals are strictly opt-in. A topic planner may recommend them, but it must
+        # never override the student's unchecked image preference or trigger a prompt.
+        use_visual_placeholders = bool(config.get("include_images")) and not explicit_no_visuals
+        prompt=("Create a complete academic TABLE OF CONTENTS for ONE coherent undergraduate research project. Use the academic blueprint below as the master plan. Include all essential points in their assigned chapters, in logical order, without adding unrelated sections. Include exactly the requested number of chapters, numbered sequentially from Chapter 1 to Chapter N. Each chapter must have a meaningful, topic-specific title and numbered subsections that map to the blueprint. Do not treat subsections as separate chapters. After the final chapter, include a standalone heading exactly 'Conclusion', then Recommendations if appropriate, References, and Appendices if relevant. Include preliminary pages in conventional order. One entry per line; no page numbers; no duplicate headings. Do not write the paper.\n\n"
                 f"LOCKED TOPIC: {title}\nEXACT CHAPTER COUNT: {config.get('chapters',5)}\nACADEMIC BLUEPRINT (AUTHORITATIVE):\n{academic_plan}\n"
-                f"VISUAL PLACEHOLDER POLICY: {'Include only the specific academically necessary/helpful placements identified by the blueprint; each marker must describe exactly what the student should insert. Never generate an image or invent an image URL.' if use_visual_placeholders else 'Do not insert image placeholders. If visuals were assessed as merely helpful, explain the relevant concept in text instead.'}\n"
-                f"Saved instructions:\n{prompt_text}\n\nFINAL VISUAL POLICY OVERRIDE: {'Insert only the specific visual placeholders identified as academically necessary in the blueprint. The earlier checkbox-off wording is superseded because the student has acknowledged that this topic requires visuals. Do not generate actual images or URLs.' if use_visual_placeholders else 'Do not insert image placeholders. This rule overrides any earlier general illustration wording.'}")
+                f"VISUAL PLACEHOLDER POLICY: {'The student explicitly enabled illustrations. Include only useful, topic-specific placeholders recommended by the blueprint. Never generate actual image files or invent image URLs.' if use_visual_placeholders else 'TEXT-ONLY MODE: The student has not enabled illustrations. Do not add image, diagram, graph, figure, or visual placeholders, even if the blueprint recommends them. Explain the ideas in words and equations instead.'}\n"
+                f"Saved instructions:\n{prompt_text}\n\nFINAL VISUAL POLICY OVERRIDE: {'Placeholders are permitted because the student explicitly opted in; add only genuinely useful ones. Do not generate actual images or URLs.' if use_visual_placeholders else 'No visual placeholders of any kind. The student did not opt in. This rule overrides every earlier suggestion in the blueprint.'}")
         toc_text=normalize_server_text(generate_with_groq(prompt))
         toc_text=_normalize_separate_end_matter_toc(toc_text)
-        toc_text=_normalize_toc_subheading_numbers(toc_text, config.get("chapters", 5))
         config["use_visual_placeholders"] = use_visual_placeholders
         config["visual_requirement_checked"] = True
         with conn.cursor() as cur:
@@ -1422,7 +1247,7 @@ def paper_start():
             cur.execute("UPDATE paper_tocs SET toc_text=%s,sections_json=%s::jsonb,updated_at=CURRENT_TIMESTAMP WHERE user_id=%s AND toc_code=%s",
                         (toc_text, json.dumps(sections), int(uid), tc))
         research,sources=search_tavily(prompt_text)
-        prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE: center the full topic in bold; include institution, faculty, department, course title/code, student name, registration number, lecturer/supervisor, academic session, and submission date. For each missing value, leave a visible blank line (____________________); do not invent details. Each preliminary-page heading must be centered and bold; body paragraphs must be justified. Put the cover first with no visible page number; use lower-case Roman numeral pagination for following preliminary pages. Use clear, plain undergraduate-level language for the abstract and other preliminary material. Keep dedication, declaration, and acknowledgements brief and sincere, without flowery wording. Do not invent personal experiences, names, or signatures. Do not include TOC entries or fabricated page numbers.\n\n"
+        prompt=("Write ONLY the cover/title page and required preliminary pages to university academic standard. Do NOT generate, include, or preview the Table of Contents. Do NOT write Chapter One or any chapter content. The TOC is a separate stage and will appear only when the user clicks Pull Next after these preliminary pages. Follow every automatic formatting rule in the saved prompt. COVER PAGE: center the full topic in bold; include institution, faculty, department, course title/code, student name, registration number, lecturer/supervisor, academic session, and submission date. For each missing value, leave a visible blank line (____________________); do not invent details. Each preliminary-page heading must be centered and bold; body paragraphs must be justified. Put the cover first with no visible page number; use lower-case Roman numeral pagination for following preliminary pages. ABSTRACT RULE (IMPORTANT): Write the Abstract NOW, before any chapter has been generated. Use ONLY the ABSTRACT PLAN, approved master discussion plan, topic purpose and approved TOC to describe what the paper covers. Briefly preview the actual planned chapter discussions in a coherent summary. Do NOT pretend to have read completed chapters, report findings/results that do not yet exist, claim experiments or research outcomes, or introduce topics absent from the plan. The Abstract is a preliminary page and must be placed after Acknowledgements (where included) and before the Table of Contents. Use clear, plain undergraduate-level language for the abstract and other preliminary material. Keep dedication, declaration, and acknowledgements brief and sincere, without flowery wording. Do not invent personal experiences, names, or signatures. Do not include TOC entries or fabricated page numbers.\n\n"
                 f"SAVED PROMPT:\n{prompt_text}\n\nMASTER ACADEMIC BLUEPRINT:\n{config.get('academic_plan','')}\n\nAPPROVED TABLE OF CONTENTS AND CHAPTER PLAN (use this to keep the abstract and scope aligned with the actual document):\n{toc_text}\n\nResearch notes:\n{research}\n\nWrite the preliminary material only.")
         prelim=remove_duplicate_sections(generate_with_groq(prompt))
         with conn.cursor() as cur:
@@ -1832,35 +1657,32 @@ def pull_next():
         previous_context = _build_document_continuity_context(
             previous_rows, title, max_chars=7600 if re.search(r"conclusion|recommendations?", title, re.I) else 5600
         )
+        # Supply the actual saved text as well as the compact continuity map. This lets
+        # Groq refer back to established definitions, arguments and evidence without
+        # ever returning the previous chapters to the user as part of this Pull Next.
+        previous_document_parts = []
+        for saved_title, saved_content in previous_rows:
+            saved_plain = content_plain_text(saved_content or "").strip()
+            if saved_plain:
+                previous_document_parts.append(f"SAVED SECTION: {saved_title}\n{saved_plain}")
+        previous_document = "\n\n".join(previous_document_parts)
+        max_previous_chars = 24000
+        if len(previous_document) > max_previous_chars:
+            # Preserve the opening and the most recent material when very long papers
+            # exceed the model context budget; the cumulative map still covers all sections.
+            first_part = previous_document_parts[0] if previous_document_parts else ""
+            tail_budget = max(0, max_previous_chars - len(first_part) - 100)
+            previous_document = first_part + "\n\n[Middle content shortened; see the cumulative continuity map above.]\n\n" + previous_document[-tail_budget:]
         project_topic = str(config.get("topic") or "").strip()
-        whole_paper_synthesis = ""
-        if re.fullmatch(r"conclusion", title.strip(), re.I):
-            whole_paper_synthesis = _generate_whole_paper_synthesis(previous_rows, project_topic, toc_text, prompt_text)
-            previous_context += "\n\nWHOLE-PAPER SYNTHESIS BRIEF — derived by reading the actual saved chapter text:\n" + whole_paper_synthesis
         chapter_toc_text = _chapter_toc_block(toc_text, title)
         page_budget = None if re.match(r"^(conclusion|recommendations?|references?|bibliography|appendices?)$", title.strip(), re.I) else _chapter_page_budget(config, title, sections)
         budget_note = (f"THIS CHAPTER'S SHARE OF THE MAIN-BODY PAGE TARGET: approximately {page_budget['pages']} A4 pages and about {page_budget['words']} words. This is chapter {page_budget['chapter_index']} of {page_budget['chapter_count']}; across all chapters, aim for {page_budget['total_pages']} A4 pages total from Chapter One to the final chapter. Cover and preliminary pages, references, and appendices are additional and do not count toward that total. Aim for roughly 280–320 words per rendered body page; use the supplied word target as a guide, not filler.\n" if page_budget else "This is supplementary material and does not count toward the requested main-body page total.\n")
-        research,source_records=search_tavily_records(f"{project_topic} scholarly sources references {title}")
-        sources=[record.get("url","") for record in source_records if record.get("url")]
-        research = (research or "")[:4000]
-        if source_records:
-            _save_project_sources(conn, pid, source_records, f"{project_topic} — {title}")
-            source_notes = []
-            for source in source_records:
-                if source.get("url"):
-                    source_notes.append(
-                        "Source title: " + (source.get("title") or "Title not supplied") +
-                        "\nSource URL: " + source.get("url", "") +
-                        ("\nPublished: " + source.get("published_date") if source.get("published_date") else "")
-                    )
-            if source_notes:
-                research += "\n\nVERIFIABLE SOURCE DETAILS FOR CITATIONS:\n" + "\n\n".join(source_notes)
         prompt=(
             "DOCUMENT QUALITY CONTRACT (mandatory): Output only the requested section body. Keep exact saved headings and sequential list numbering. "
             "Use plain readable equations, never LaTeX. Bold key terms on first use.\n\n"
             "UNDERGRADUATE VOICE: Write in clear, natural Nigerian university-level academic English. Keep the language straightforward, mature and readable, not childish or overly formal. "
             "Explain ideas as a knowledgeable student would: define important terms, make the point, explain why it matters, and connect it to the topic. "
-            "Vary sentence openings, sentence length and paragraph size naturally. Mix concise statements with fuller explanations where needed. Let the explanation develop from the specific point rather than forcing every paragraph into the same shape. "
+            "Vary sentence openings, sentence length and paragraph size naturally. Mix concise statements with fuller explanations where needed. "
             "Avoid inflated expressions, unnecessary jargon, repeated signposting, generic introductions, mechanical topic sentences, and stock phrases such as 'in the contemporary landscape' or 'it is worth noting'. "
             "Do not make every paragraph follow the same pattern or force a definition-formula-example-limitations sequence into every subsection. "
             "Use transitions that show the actual relationship between ideas; do not insert transition words just to sound academic. "
@@ -1868,13 +1690,14 @@ def pull_next():
             "Do not invent first-person reflections, personal experience, experiments, data, sources, or opinions. Never add deliberate mistakes.\n\n"
             "ACADEMIC STANDARD: Explain the required concepts accurately and with enough depth for the allocated page target. Use relevant theory, examples, analysis, and credible supplied evidence where appropriate. "
             "Never invent research findings or references.\n\n"
-            "UNIVERSITY TEXTBOOK STANDARD: Explain concepts thoroughly. Define terms accurately. Provide background, theories, components, applications, limitations and critical analysis where relevant. "
-            "Connect ideas progressively. Use examples and evidence. Adapt to the discipline. Avoid shallow or repetitive writing, empty phrases, and artificial padding. "
-            "Never invent research findings or data. Generate original explanations.\n\n"
+            "DEPTH AND EXPLANATION STANDARD: Give each subsection the depth its subject requires. Explain important relationships, causes, consequences, comparisons, or applications where they genuinely belong. "
+            "Use specific examples and evidence from the supplied research. Do not force every subsection into the same structure, add irrelevant limitations, or repeat background already covered elsewhere. "
+            "Keep the explanation focused on the approved heading and show why the point matters to the paper's topic. Never invent research findings or data.\n\n"
             f"Write ONLY the next section titled exactly: {title}. Do not write any other chapter or repeat content already generated. "
             f"LOCKED RESEARCH TOPIC: {project_topic}. Every paragraph, example, method, finding, and recommendation must directly serve this exact topic. "
             "Do not change the research subject, introduce a second project, or drift into an adjacent topic. Use prior chapter context to maintain continuity, but do not repeat its wording. "
             f"PRIOR GENERATED CONTEXT (continuity reference only):\n{previous_context}\n\n"
+            f"SAVED WORKING DOCUMENT (actual text of previously completed sections; use it to avoid repetition and preserve continuity, but do not reproduce it in the new response):\n{previous_document or '[No previous body sections yet; Chapter One starts the paper.]'}\n\n"
             f"Apply ALL automatic Tempaper rules in the saved prompt. Current role: {chapter_role}. {budget_note}"
             "Use the saved TOC as the authoritative heading checklist: include every relevant subsection for this chapter in the exact order and preserve its wording. "
             "Finish each subsection before starting the next. Identify whether each subsection needs explanation, list, example, comparison, calculation/solution, or a combination. "
@@ -1884,33 +1707,53 @@ def pull_next():
             "Keep the chapter substantive and informative; do not pad with repetition. Use academic tone, critical reasoning and credible citations from provided research notes. Do not add a new TOC or fabricate page numbers or sources.\n\n"
             f"Original saved instructions (mandatory on every pull):\n{prompt_text}\n\nMASTER ACADEMIC BLUEPRINT (follow consistently; do not introduce unplanned topics):\n{config.get('academic_plan','')}\n\nAuthoritative TOC block for THIS section only:\n{chapter_toc_text}\n\nSection {next_index} of {len(sections)}. Write this section only."
         )
-        prompt += ("\n\nFINAL VISUAL POLICY OVERRIDE: Insert only the specific image/diagram placeholders that the academic blueprint identifies as necessary for this topic. Each placeholder must use [[ADD_IMAGE_HERE|MAIN LABEL|DESCRIPTIVE CAPTION]] and must be placed exactly where it supports the explanation. The student supplies the actual image; never generate an image or URL." if config.get("use_visual_placeholders", config.get("include_images", False)) else "\n\nFINAL VISUAL POLICY OVERRIDE: Do not insert image placeholders. Explain the relevant ideas clearly in text and equations instead. This overrides any conflicting earlier illustration wording.")
-        if re.fullmatch(r"conclusion", title.strip(), re.I):
+        allow_visual_placeholders = bool(config.get("include_images", False)) and bool(config.get("use_visual_placeholders", config.get("include_images", False)))
+        prompt += ("\n\nFINAL VISUAL POLICY OVERRIDE: The student explicitly opted in to illustrations. Insert only useful, topic-specific placeholders from the approved blueprint, using [[ADD_IMAGE_HERE|MAIN LABEL|DESCRIPTIVE CAPTION]]. Never generate actual image files or invent image URLs." if allow_visual_placeholders else "\n\nFINAL VISUAL POLICY OVERRIDE: TEXT ONLY. The student did not explicitly opt in to images. Do not output image placeholders, figure markers, diagrams, graphs, or image instructions, even if the blueprint recommends them. Explain relevant ideas in text and equations. This overrides every conflicting instruction.")
+        if re.search(r"^(conclusion|recommendations?)$", title.strip(), re.I):
             prompt += (
-                "\n\nWHOLE-DOCUMENT CONCLUSION — READ AND SUMMARISE THE PAPER, NOT JUST THE TOPIC: "
-                "This section must be a clear, connected summary of the actual term paper that has already been generated. "
-                "Use the full-paper synthesis brief and the saved chapter text as the evidence base. Cover the central discussion in every chapter, "
-                "bring the important points together, and show how the discussion answers the stated objectives. Do not merely list chapter titles. "
-                "Write in natural undergraduate academic English, with a human, measured flow and no repetitive template phrases. "
-                "Do not repeat the introduction word for word, introduce new information, add recommendations here unless the TOC explicitly combines them, "
-                "or claim findings/data that the chapters did not establish. If the paper is explanatory rather than empirical, summarise its conclusions as "
-                "the main understandings reached through the discussion, not as fabricated research findings. End with a concise closing statement.\n"
-                "Use this final synthesis brief as the chapter-by-chapter factual checklist; do not omit a chapter or add points absent from it:\n"
-                + str(whole_paper_synthesis or "")[:4200]
+                "\n\nWHOLE-PAPER SYNTHESIS REQUIREMENT: This is a separate end section for the complete paper. "
+                "Use the cumulative continuity map and the original saved research objectives/questions. First identify the actual issues and arguments established in the generated chapters; then explain how they answer each objective. "
+                "Do not describe a chapter that is absent from the saved TOC or continuity map. Do not introduce new theories, examples, methods, statistics or findings at this stage. "
+                "The conclusion must close the exact topic and reflect the real chapter count, order and content.\n"
+            )
+        if re.fullmatch(r"recommendations?", title.strip(), re.I):
+            prompt += (
+                "\n\nRECOMMENDATIONS QUALITY RULES: Base every recommendation only on a specific issue, gap, implication, or opportunity actually discussed in the completed chapters. "
+                "Do not use fresh web research to invent new problems, and do not recommend unrelated academic-writing, database, software, or research-process activities. "
+                "Follow an explicit number of recommendations in the saved instructions; if none is specified, provide 5 to 7 well-developed recommendations. "
+                "Use a clear numbered list. Each item must begin with one direct action, identify the relevant actor or institution where the paper supports one, and briefly explain why the action follows from the discussion. "
+                "Keep each item distinct; do not restate the same action in different words. Avoid vague advice such as 'more research should be done' unless the chapters identify a precise unanswered question. "
+                "Write each recommendation as one complete, coherent paragraph. Never output partial sentence fragments, cumulative rewrites of the same opening, repeated versions of a sentence, or progress/status text. "
+                "Do not claim that a policy, programme, survey, or institution exists unless the completed paper establishes it.\n"
             )
         if re.match(r"^(references?|bibliography|works cited)$", title.strip(), re.I):
-            collected_source_context = _project_source_context(conn, pid, previous_rows, max_chars=18000)
-            prompt += ("\n\nUNIFIED PROJECT REFERENCE COMPILATION: This is the one final reference list for the complete paper, not references for this last section alone. "
-                       "Compile sources collected across ALL generated chapters and any sources explicitly cited in those chapters. Use the source ledger below as the primary bibliographic evidence. "
-                       "Include only sources actually used or cited in the paper; remove duplicate URLs/works; alphabetize consistently where the requested style requires it; use one consistent academic format. "
-                       "Use only bibliographic details supported by the source metadata/snippet or the cited source itself. If author/date details are unavailable, do not guess them; use the organisation/title and (n.d.) only when justified by the source. "
-                       "Keep the references as one continuous, unified list: one complete source per entry, with no chapter-by-chapter divisions, thematic groups, or invented subsection labels. Do not divide references by chapter, do not fabricate authors, titles, journals, dates, volume/issue numbers, page ranges, DOIs or URLs. Return complete reference entries, not a heading-only response.\n\n"
-                       f"SOURCES COLLECTED ACROSS THIS PROJECT:\n{collected_source_context}\n")
-        if re.match(r"^(appendix|appendices)$", title.strip(), re.I):
-            prompt += ("\n\nAPPENDIX CONTENT RULE: Treat the appendix as supporting material attached to the completed paper, not as another discussion chapter and not as a preview. "
-                       "Read the actual chapter content and include only supplementary material that the paper explicitly uses, refers to, or genuinely needs (for example, a supplied instrument, a source-supported supplementary table, or a clearly labelled supporting document). "
-                       "Never invent questionnaires, raw data, measurements, results, institutional forms, or documents. Do not repeat the chapter discussion. If no genuine supplementary item exists, state briefly that no appendix material was required rather than inventing one.\n")
-        content=_dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(prompt,research)))
+            prompt += ("\n\nREFERENCE INTEGRITY RULE: Build the reference list from the verifiable research notes and source URLs supplied with this request, plus sources explicitly cited in the saved chapters. "
+                       "Do not invent authors, publication titles, journal names, dates, volume/issue numbers, page ranges, DOIs, or URLs. Use the requested citation style where specified. "
+                       "Return real reference entries; never return only a heading or a blank page.")
+        # Synthesis sections must be grounded in the chapters already generated and saved.
+        # A fresh web search at this stage can introduce unrelated claims and recommendations.
+        if re.fullmatch(r"(?:conclusion|recommendations?)", title.strip(), re.I):
+            research, sources = "", []
+        else:
+            research, sources = search_tavily(f"{project_topic} scholarly sources references {title}")
+            research = (research or "")[:4000]
+        if re.fullmatch(r"recommendations?", title.strip(), re.I):
+            raw_content = generate_with_groq(prompt, research)
+            # Detect the defect before any normalizer can hide the original token-by-token echoes.
+            echo_detected = _has_progressive_echo(raw_content)
+            if echo_detected:
+                retry_prompt = (
+                    "REWRITE THE RECOMMENDATIONS FROM THE BEGINNING. Return only the finished section, not a draft or a sequence of edits. "
+                    "Write 5–7 distinct, complete numbered recommendations unless the saved instructions specify another count. "
+                    "Each item must be a full paragraph. Never repeat a sentence as it grows, output partial phrases, or include intermediate text snapshots. "
+                    "Base every item only on the completed chapters.\n\n" + prompt
+                )
+                raw_content = generate_with_groq(retry_prompt, "")
+                if _has_progressive_echo(raw_content):
+                    return jsonify({"error":"Recommendations contained repeated partial text and were not saved. Please retry generation; your completed chapters remain safe."}),502
+            content = _dedupe_repeated_headings(remove_duplicate_sections(raw_content))
+        else:
+            content=_dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(prompt,research)))
         if _chapter_number(title) is not None:
             topic_issues = _topic_alignment_issues(content, project_topic)
             if topic_issues:
@@ -1942,13 +1785,19 @@ def pull_next():
             if post_repair_topic_issues:
                 return jsonify({"error":"The repaired chapter no longer matches the approved project topic. Nothing was saved.", "checks":post_repair_topic_issues}),502
         content = _strip_separate_end_matter_from_final_chapter(content, title, config)
-        if config.get("use_visual_placeholders", config.get("include_images", False)) and not re.match(r"^(references?|bibliography|works cited|table of contents|list of figures|list of tables)$", title.strip(), re.I):
+        if allow_visual_placeholders and not re.match(r"^(references?|bibliography|works cited|table of contents|list of figures|list of tables)$", title.strip(), re.I):
             content = _render_ai_image_placeholders(content)
         if len(content_plain_text(content).split()) < 35:
             return jsonify({"error":f"{title} returned too little usable content. Nothing was saved; please retry."}),502
         with conn.cursor() as cur:
             cur.execute("INSERT INTO paper_sections (project_id,order_no,section_key,section_title,content_text,word_count) VALUES (%s,%s,%s,%s,%s,%s)",(int(pid),next_index,key,title,content,len(content_plain_text(content).split())))
-            cur.execute("UPDATE paper_projects SET current_index=%s,updated_at=CURRENT_TIMESTAMP WHERE id=%s",(next_index,int(pid)))
+            cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s ORDER BY order_no", (int(pid),))
+            working_rows = cur.fetchall()
+            working_document = "\n\n".join(
+                (f"# {row_title}\n\n{content_plain_text(row_content)}" if row_title else content_plain_text(row_content))
+                for row_title, row_content in working_rows
+            )
+            cur.execute("UPDATE paper_projects SET current_index=%s,merged_content=%s,updated_at=CURRENT_TIMESTAMP WHERE id=%s",(next_index,working_document,int(pid)))
             cur.execute("UPDATE paper_tocs SET updated_at=CURRENT_TIMESTAMP WHERE toc_code=%s",(tc,))
         conn.commit()
         resp = {"message":f"{title} generated.","title":title,"result":content,"order_no":next_index,"current_index":next_index,
@@ -2947,22 +2796,84 @@ def _chapter_continuity_summary(text, max_chars=900):
     return summary
 
 
+def _has_progressive_echo(text):
+    """Return True when three or more adjacent non-empty lines form cumulative prefixes."""
+    lines = [re.sub(r"\s+", " ", line).strip().casefold().rstrip(" .,:;–—-")
+             for line in str(text or "").splitlines() if line.strip()]
+    chain = 1
+    previous = ""
+    for line in lines:
+        if previous and line.startswith(previous) and len(line) > len(previous):
+            chain += 1
+            if chain >= 3:
+                return True
+        else:
+            chain = 1
+        previous = line
+    return False
+
+
 def _collapse_progressive_lines(text):
-    """Collapse streamed partial lines where each line is a longer prefix of the next (common on References)."""
+    """Remove cumulative partial-response echoes without deleting ordinary repeated prose.
+
+    Some upstream responses can contain a sequence such as:
+        Integrate
+        Integrate indigenous
+        Integrate indigenous trade networks
+
+    Treat it as an echoed generation sequence only when at least three consecutive
+    non-empty lines form a strict prefix chain. Keep the final, most complete line.
+    A single repeated opening phrase is not enough to trigger this cleanup.
+    """
+    lines = str(text or "").splitlines()
     out = []
-    for line in str(text or "").splitlines():
-        cur = line.strip()
-        if not cur:
-            out.append(line)
+    i = 0
+
+    def comparable(value):
+        value = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", value)
+        return re.sub(r"\s+", " ", value).strip().casefold().rstrip(" .,:;–—-")
+
+    while i < len(lines):
+        if not lines[i].strip():
+            out.append(lines[i])
+            i += 1
             continue
-        if out:
-            prev = out[-1].strip()
-            if prev and cur.startswith(prev) and 0 < (len(cur) - len(prev)) < 100:
-                out[-1] = line
+
+        run = [i]
+        j = i + 1
+        previous = comparable(lines[i])
+        while j < len(lines):
+            if not lines[j].strip():
+                # Blank lines may separate streamed snapshots; allow at most one
+                # blank line inside a candidate chain, but preserve it if no chain forms.
+                k = j + 1
+                if k >= len(lines) or not lines[k].strip():
+                    break
+                candidate = comparable(lines[k])
+                if previous and candidate.startswith(previous) and len(candidate) > len(previous):
+                    run.append(k)
+                    previous = candidate
+                    j = k + 1
+                    continue
+                break
+            candidate = comparable(lines[j])
+            if (previous and candidate.startswith(previous)
+                    and len(candidate) > len(previous)
+                    and len(candidate) <= 2200):
+                run.append(j)
+                previous = candidate
+                j += 1
                 continue
-            if prev and prev.startswith(cur) and 0 < (len(prev) - len(cur)) < 100:
-                continue
-        out.append(line)
+            break
+
+        if len(run) >= 3:
+            out.append(lines[run[-1]])
+            i = run[-1] + 1
+            continue
+
+        out.append(lines[i])
+        i += 1
+
     return "\n".join(out)
 
 
