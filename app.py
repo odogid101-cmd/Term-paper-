@@ -635,6 +635,59 @@ def content_plain_text(value):
     return value
 
 
+def _appendix_is_warranted(prompt_text, prior_rows):
+    """Appendices are optional: keep them only when the student asks or the paper cites supplied supporting material."""
+    request_text = str(prompt_text or "")
+    explicit = re.search(
+        r"\b(?:include|add|attach|provide|prepare|create|require|needs?)\b[^.!?]{0,90}\bappendi(?:x|ces)\b|\bappendi(?:x|ces)\b[^.!?]{0,60}\b(?:include|add|attach|provide|required|requested)\b",
+        request_text, re.I
+    )
+    if explicit and not re.search(r"\b(?:do not|don't|no|without|not required|not needed)\b[^.!?]{0,45}\bappendi(?:x|ces)\b", request_text, re.I):
+        return True
+    for row in prior_rows or []:
+        body = content_plain_text(row[1] if len(row) > 1 else row).lower()
+        if re.search(r"\b(?:see|refer to|provided in|shown in)\s+appendix\s+[a-z0-9]", body):
+            return True
+    return False
+
+
+def _reference_quality_issues(reference_content, prior_rows):
+    """Conservative checks: block obvious placeholders/duplicates; warn on unmatched author-year citations."""
+    plain = content_plain_text(reference_content)
+    lines = [re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", x).strip() for x in plain.splitlines() if x.strip()]
+    lines = [x for x in lines if not re.match(r"^(references?|bibliography|works cited)\s*$", x, re.I)]
+    blocking = []
+    if len(lines) < 2:
+        blocking.append("fewer than two identifiable reference entries")
+    placeholder_patterns = [
+        r"\[pages? not specified\]", r"\[author(?: name)? not specified\]",
+        r"\[title not specified\]", r"\[publication details? not specified\]",
+        r"\b(?:journal name|publisher name|insert doi|add url|author name here)\b",
+        r"\b(?:details unavailable|publication details unavailable)\b"
+    ]
+    if any(re.search(pattern, plain, re.I) for pattern in placeholder_patterns):
+        blocking.append("one or more entries contain unfinished bibliographic placeholders")
+    normalized = [re.sub(r"[^a-z0-9]", "", x.lower()) for x in lines]
+    if len(normalized) != len(set(normalized)):
+        blocking.append("duplicate reference entries")
+
+    # Match common author-year citations against surnames in the reference list.
+    reference_text = " ".join(lines).lower()
+    cited = set()
+    for row in prior_rows or []:
+        title = str(row[0] or "") if len(row) > 1 else ""
+        if re.match(r"^(?:references?|bibliography|works cited|appendices?)$", title.strip(), re.I):
+            continue
+        body = content_plain_text(row[1] if len(row) > 1 else row)
+        for m in re.finditer(r"\(([A-Z][A-Za-z'’\-]+)(?:\s+et\s+al\.)?[, ]+((?:19|20)\d{2}[a-z]?)\)", body):
+            cited.add(m.group(1).lower())
+        for m in re.finditer(r"\b([A-Z][A-Za-z'’\-]+)\s+\(((?:19|20)\d{2}[a-z]?)\)", body):
+            cited.add(m.group(1).lower())
+    unmatched = sorted(name for name in cited if not re.search(r"\b" + re.escape(name) + r"\b", reference_text))
+    warnings = (["in-text author-year citations without an obvious matching reference entry: " + ", ".join(unmatched[:8])] if unmatched else [])
+    return blocking, warnings
+
+
 def _inline_markdown_html(text):
     escaped = html_escape(str(text), quote=False)
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escaped)
@@ -1752,7 +1805,25 @@ def pull_next():
             }), 200
 
         next_index=int(current_index)+1
-        if next_index>len(sections): return jsonify({"message":"All sections in the saved table of contents have been generated.","done":True}),200
+        # Skip optional appendix slots when the student did not request appendices and
+        # the completed paper does not refer to any supplied supporting material.
+        while next_index <= len(sections):
+            candidate = sections[next_index-1]
+            candidate_title = str(candidate.get("title") or "")
+            if not re.match(r"^(?:appendices|appendix)\b", candidate_title.strip(), re.I):
+                break
+            with conn.cursor() as cur:
+                cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s AND order_no>0 AND order_no<%s ORDER BY order_no", (int(pid), next_index))
+                appendix_context_rows = cur.fetchall()
+            if _appendix_is_warranted(prompt_text, appendix_context_rows):
+                break
+            with conn.cursor() as cur:
+                cur.execute("UPDATE paper_projects SET current_index=%s,updated_at=CURRENT_TIMESTAMP WHERE id=%s", (next_index, int(pid)))
+            conn.commit()
+            logger.info("Skipped optional appendices for project %s; no supporting material was requested or cited.", pid)
+            current_index = next_index
+            next_index += 1
+        if next_index>len(sections): return jsonify({"message":"All required sections have been generated. Optional appendices were skipped because no supporting material was requested or needed.","done":True,"skipped_optional_appendices":True}),200
         item=sections[next_index-1]; title=str(item.get("title") or f"Section {next_index}"); key=str(item.get("key") or f"section-{next_index}")
         with conn.cursor() as cur:
             cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s AND order_no=%s",(int(pid),next_index)); existing=cur.fetchone()
@@ -1912,16 +1983,21 @@ def pull_next():
                 remaining_topic_issues = _topic_alignment_issues(content, project_topic)
                 if remaining_topic_issues:
                     return jsonify({"error":"The generated chapter did not pass the saved-topic consistency check. Nothing was saved. Please retry generation.", "checks":remaining_topic_issues}),502
+        reference_quality_notes = []
         if re.match(r"^(references?|bibliography|works cited)$", title.strip(), re.I):
-            # A heading-only response must never be committed as a successful blank references page.
+            # Do not accept placeholder or duplicate entries as finished references.
             ref_lines = [ln.strip() for ln in content_plain_text(content).splitlines() if ln.strip()]
-            if len(ref_lines) < 2 or len(content_plain_text(content).split()) < 45:
-                retry_prompt = prompt + "\n\nCRITICAL: Return actual formatted reference entries, not a heading or blank page. Include only sources genuinely cited/used in this paper; never fabricate authors, titles, journals, DOIs, or URLs. If no verifiable sources are available, state that clearly rather than returning an empty page."
+            prior_reference_context = previous_rows
+            blocking_issues, citation_warnings = _reference_quality_issues(content, prior_reference_context)
+            if len(ref_lines) < 2 or len(content_plain_text(content).split()) < 45 or blocking_issues:
+                retry_prompt = prompt + "\n\nREFERENCE QUALITY REPAIR: Return complete, distinct, real reference entries for sources actually cited in the saved paper. Remove all template placeholders such as '[pages not specified]'. Do not invent missing publication details. If a detail cannot be verified, omit it rather than inserting a placeholder. Resolve the following detected issues where possible: " + "; ".join(blocking_issues or ["too few complete entries"]) + "."
                 content = _dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(retry_prompt, research)))
+                blocking_issues, citation_warnings = _reference_quality_issues(content, prior_reference_context)
             ref_lines = [ln.strip() for ln in content_plain_text(content).splitlines() if ln.strip()]
-            if len(ref_lines) < 2 or len(content_plain_text(content).split()) < 35:
-                return jsonify({"error":"References were not generated with usable entries. Nothing was saved; try Pull Next again after checking the research/source settings."}),502
-        quality_notes = []
+            if len(ref_lines) < 2 or len(content_plain_text(content).split()) < 35 or blocking_issues:
+                return jsonify({"error":"References still contain incomplete or duplicate entries and were not saved. Your completed chapters remain safe; retry references after checking the available sources.","quality_issues":blocking_issues}),502
+            reference_quality_notes.extend(citation_warnings)
+        quality_notes = list(reference_quality_notes)
         if _chapter_number(title) is not None:
             content, quality_issues = _repair_incomplete_chapter(content, title, prompt_text, chapter_toc_text, research)
             if quality_issues:
@@ -1936,6 +2012,11 @@ def pull_next():
             content = _render_ai_image_placeholders(content)
         else:
             content = _strip_unrequested_visual_markup(content)
+        if re.match(r"^(?:appendices|appendix)\b", title.strip(), re.I) and re.search(r"(?i)\bno appendi(?:x|ces) (?:are )?(?:necessary|required|needed)|\bappendi(?:x|ces) (?:are )?not (?:necessary|required|needed|applicable)", content_plain_text(content)):
+            with conn.cursor() as cur:
+                cur.execute("UPDATE paper_projects SET current_index=%s,updated_at=CURRENT_TIMESTAMP WHERE id=%s", (next_index, int(pid)))
+            conn.commit()
+            return jsonify({"message":"No relevant supporting material was identified, so Appendices were skipped.","title":"Appendices","skipped":True,"current_index":next_index}),200
         if len(content_plain_text(content).split()) < 35:
             return jsonify({"error":f"{title} returned too little usable content. Nothing was saved; please retry."}),502
         with conn.cursor() as cur:
