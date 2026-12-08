@@ -1771,6 +1771,7 @@ def pull_next():
                     "UNDERGRADUATE VOICE (critical for humanization): Write as a competent Nigerian undergraduate, not a textbook or AI template. "
                     "Use clear, natural university-level academic English. Vary sentence openings, length and paragraph size. Prefer direct wording. "
                     "Do not insert Problem/Aim/Objectives/Research questions/Significance/Scope blocks unless those headings are in the TOC for this section. "
+                    "Avoid AI-writing signs: no pivotal/crucial/testament language, no trailing emphasizing/highlighting clauses, no Overall/In summary openers, no vague experts-say, no delve/tapestry/foster hype. "
                     "Avoid stock phrases such as 'in the contemporary landscape', 'it is worth noting', 'plays a pivotal role', 'delve into', "
                     "'Furthermore/Moreover' as repeated openers, and definition-formula-example-limitations templates. "
                     "Use practical, topic-specific examples. Do not invent experiences, data, sources, quotations, or findings.\n\n"
@@ -1900,6 +1901,7 @@ def pull_next():
             "UNDERGRADUATE VOICE (critical for humanization): Write as a competent Nigerian undergraduate explaining the topic to a classmate, not as a textbook or AI essay generator. "
             "Keep the language straightforward, mature and readable — neither childish nor overly formal. "
             "NO RESEARCH-PROPOSAL TEMPLATE IN CHAPTER BODY: Do not insert Problem statement, Aim, Objectives, Research questions, Significance, or Scope and limitations unless those exact headings appear in the TOC block for this section. Open with ordinary academic prose under the chapter title, then use only the listed subheadings. "
+            "Also avoid AI-writing signs in this section: no pivotal/crucial/testament/evolving landscape phrasing; no trailing emphasizing/highlighting/underscoring clauses; no In summary/Overall/It is worth noting openers; no vague experts-say claims; no delve/tapestry/foster hype vocabulary. "
             "Explain ideas the way a good student would: define the important term, state the point clearly, say why it matters for the topic, then move on. "
             "Vary sentence openings and lengths. Mix short direct sentences with longer explanatory ones. Do not make consecutive paragraphs the same length or structure. "
             "Avoid stock AI / template phrases such as: 'in the contemporary landscape', 'it is worth noting', 'plays a pivotal role', 'delve into', "
@@ -3043,6 +3045,15 @@ def _postprocess_generated_prose(text):
         (r"(?i)\bplays? a (?:pivotal|crucial|vital) role\b", "is important"),
         (r"(?i)\bdelve(?:s)? into\b", "examine"),
         (r"(?i)\bmultifaceted nature of\b", "many aspects of"),
+        (r"(?i)\b(?:this|the) (?:pivotal|crucial|vital) (?:role|moment|step)\b", "this important point"),
+        (r"(?i)\ba testament to\b", "evidence of"),
+        (r"(?i)\bindelible mark\b", "lasting effect"),
+        (r"(?i)\bevolving landscape\b", "changing situation"),
+        (r"(?i)\bunderscores? the\b", "shows the"),
+        (r"(?i)\bfostering\b", "supporting"),
+        (r"(?m)^(Overall|In summary|In conclusion),\s+", ""),
+        (r"(?i)\bit is (?:also )?worth noting that\b", "Note that"),
+        (r"(?i)\bit is important to note that\b", "Note that"),
     ]
     for pattern, repl in replacements:
         s = re.sub(pattern, repl, s)
@@ -3059,13 +3070,21 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
         "You are Tempaper, helping Nigerian university students write undergraduate term papers that sound human. "
         "Accuracy and depth matter, but the voice must be that of a competent undergraduate — not a textbook, encyclopedia, corporate report, or AI template. "
         "Write natural Nigerian undergraduate academic English: mature, direct, and readable. Prefer plain wording. "
-        "Vary sentence openings, sentence length, and paragraph size. Mix short clarifying sentences with longer explanations. Avoid making consecutive paragraphs the same length or shape. "
+        "Vary sentence openings, sentence length, and paragraph size. Mix short clarifying sentences with longer explanations. "
         "Do NOT insert rigid research-proposal blocks (Problem statement, Aim, Objectives, Research questions, Significance, Scope and limitations) inside chapter bodies unless those exact headings appear in the saved TOC for that section. "
-        "Start chapters by introducing the topic in ordinary academic prose, then follow only the TOC subheadings. "
-        "Avoid stock fillers and template openers such as: 'In this section', 'It is important to note', 'Furthermore', 'Moreover', 'In the contemporary landscape', 'This chapter aims to', 'In light of the foregoing', 'delve into', 'multifaceted', 'plays a pivotal role'. "
+        "Start chapters with ordinary academic prose under the chapter title, then follow only the TOC subheadings. "
+        "AVOID AI-WRITING SIGNS (mandatory — drawn from common LLM habits; do not use these patterns): "
+        "1) Inflated significance language: do not call ordinary points pivotal, crucial, vital, a testament, indelible, transformative, or say they mark a shift, reflect a broader movement, or set the stage. State the point plainly. "
+        "2) Trailing -ing filler clauses: do not tack on phrases such as emphasizing..., highlighting..., underscoring..., reflecting..., contributing to..., fostering..., showcasing... after a fact. End the sentence when the fact is stated. "
+        "3) Forced rule-of-three lists of adjectives or abstract nouns (innovative, transformative, and groundbreaking). Use only the words that are needed. "
+        "4) Contrast templates such as not just X, but Y / not merely X, but also Y unless the contrast is genuinely necessary and specific. "
+        "5) AI vocabulary clusters — avoid these words/phrases unless unavoidable in a technical sense: delve, tapestry, pivotal, underscore/underscores, foster, testament, intricate, landscape (figurative), vibrant, showcasing, robust (figurative), meticulous, evolving landscape, in the contemporary landscape, it is worth noting, it is important to note. "
+        "6) Vague attribution: do not write experts say, studies show, research has shown, industry reports, it has been noted unless you name a real, checkable source already supplied in the research notes. "
+        "7) Section-ending editorial formulas: avoid In summary, In conclusion, Overall, Importantly, Notably as paragraph openers. Close sections with the last real point, not a polished wrap-up slogan. "
+        "8) Promotional or brochure tone: no breathtaking, clean and modern, nested in the heart of, or similar marketing language. "
+        "9) Chatbot leftovers: never write I hope this helps, as of my last knowledge update, here is your paper, or any meta commentary. "
         "Do not force every subsection into definition → formula → example → limitations. Use that only when it truly fits. "
-        "Do not repeat the same idea in new words. Skip automatic limitations paragraphs unless the heading needs them. "
-        "For practical topics, explain real situations (Nigerian farms, markets, policies, labs) instead of abstract encyclopedic lists. "
+        "For practical topics, use concrete Nigerian situations (farms, markets, campuses, labs, local engineering) instead of abstract encyclopedic lists. "
         "Never invent first-person experiences, fieldwork, experiments, surveys, data, opinions, quotations, or personal involvement. Do not add deliberate mistakes. "
         "Keep dedication, declaration and acknowledgements brief and sincere. "
         "Follow the saved TOC order, exact headings, page target, formatting and citation requirements. "
@@ -3082,15 +3101,20 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
         "Sound like a competent Nigerian undergraduate student, not a textbook or polished AI essay. "
         "Vary sentence openings, length, and paragraph size. Prefer direct wording. "
         "Ban rigid chapter-opening templates: do not insert Problem statement / Aim / Objectives / Research questions / Significance / Scope blocks unless those headings are explicitly in the TOC for this section. "
-        "Avoid stock phrases: 'In the contemporary landscape', 'It is worth noting that', 'Furthermore, it is evident that', "
-        "'This chapter aims to', 'In light of the foregoing', 'delve into', 'multifaceted nature', 'plays a pivotal role', 'In this section we will'. "
+        "AVOID AI-WRITING SIGNS: no inflated significance (pivotal, crucial, testament, marks a shift, evolving landscape); "
+        "no trailing -ing fillers (emphasizing, highlighting, underscoring, fostering, showcasing); "
+        "no forced rule-of-three adjective stacks; no 'not just X, but Y' templates; "
+        "no AI vocabulary clusters (delve, tapestry, underscore, foster, intricate, vibrant, meticulous, robust as hype); "
+        "no vague 'experts say/studies show' without a named supplied source; "
+        "no section openers/closers such as In summary, Overall, It is worth noting, It is important to note; "
+        "no promotional brochure tone; no chatbot phrases. "
         "Do not force definition-formula-example-limitations into every subsection. "
         "Use practical, topic-specific Nigerian examples where relevant. "
         "Keep dedication, declaration and acknowledgements brief and plain. "
         "Never invent first-person experiences, reflections, experiments, fieldwork, data, sources, quotations or opinions; do not add deliberate mistakes. "
         "EQUATION RULE: plain readable text only. Never LaTeX or frac{...}. "
-        "Conclusion: unified whole-paper synthesis in natural prose — no chapter-by-chapter report, no 'Chapter One discussed'. "
-        "Recommendations: only actions that follow from the completed discussion; no generic 'more research' or unrelated database/writing-tool advice. "
+        "Conclusion: unified whole-paper synthesis in natural prose — no chapter-by-chapter report, no 'Chapter One discussed', no Overall/In conclusion opener. "
+        "Recommendations: only actions that follow from the completed discussion; vary item length; no generic 'more research' or unrelated tool/database advice. "
         "Do not claim interviews, surveys, observations, experiments or statistical results unless they appear in the supplied material.\n\n"
     )
     combined_body = f"{context_text}\n\n{prompt}" if context_text else str(prompt or "")
