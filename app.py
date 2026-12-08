@@ -2058,6 +2058,108 @@ def pull_next():
 
 
 
+def _split_final_edit_chunks(text, max_chars=5200):
+    """Split existing section text at paragraph boundaries for bounded Groq edits."""
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n", str(text or "").strip()) if part.strip()]
+    chunks, current = [], []
+    current_len = 0
+    for paragraph in paragraphs:
+        # Keep an unusually long paragraph intact rather than silently cutting a sentence.
+        if current and current_len + len(paragraph) + 2 > max_chars:
+            chunks.append("\n\n".join(current))
+            current, current_len = [], 0
+        current.append(paragraph)
+        current_len += len(paragraph) + 2
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks
+
+
+def _final_edit_structure_is_safe(original, revised):
+    """Reject edits that alter headings, citation tokens, or remove too much content."""
+    original = str(original or "").strip()
+    revised = str(revised or "").strip()
+    if not original or not revised:
+        return False
+    ratio = len(revised) / max(1, len(original))
+    if ratio < 0.68 or ratio > 1.48:
+        return False
+    heading_re = re.compile(r"(?m)^\s*(#{1,6}\s+.+?)\s*$")
+    if heading_re.findall(original) != heading_re.findall(revised):
+        return False
+    # Preserve explicit citation forms verbatim. This is a conservative check, not source verification.
+    citation_re = re.compile(r"\[[0-9]{1,3}\]|\([A-Z][A-Za-z'’-]+(?:\s+et\s+al\.)?,?\s+\d{4}[a-z]?\)")
+    original_citations = citation_re.findall(original)
+    revised_citations = citation_re.findall(revised)
+    if original_citations != revised_citations:
+        return False
+    # Preserve numeric values and explicit figure/table labels exactly as supplied.
+    number_tokens = lambda value: re.findall(r"\d+(?:\.\d+)?", value)
+    if number_tokens(original) != number_tokens(revised):
+        return False
+    visual_labels = lambda value: re.findall(r"(?i)\b(?:fig(?:ure)?|table)\.?\s*\d+(?:\.\d+)?", value)
+    if visual_labels(original) != visual_labels(revised):
+        return False
+    # Keep standalone equation-like lines intact so the editing pass cannot corrupt notation.
+    equation_lines = lambda value: [
+        re.sub(r"\s+", " ", line.strip())
+        for line in value.splitlines()
+        if len(line.strip()) >= 3 and re.search(r"(?:=|≈|≠|≤|≥|∫|∑|∇|\^|_[{A-Za-z0-9])", line)
+        and not line.strip().startswith(("#", "-", "*"))
+    ]
+    if equation_lines(original) != equation_lines(revised):
+        return False
+    return True
+
+
+def _groq_edit_existing_section(section_title, source_content, document_outline):
+    """Improve clarity of existing prose without regenerating or replacing the section."""
+    source_content = str(source_content or "")
+    # Preserve rich editor content (figures, user images, tables, and styling) byte-for-byte.
+    # The text-only editing pass must never discard user-added visual material.
+    if source_content.startswith(RICH_HTML_MARKER):
+        return source_content, False, "rich_content_preserved"
+    title_lower = str(section_title or "").lower()
+    if any(term in title_lower for term in ("preliminary", "table of contents", "reference", "bibliography", "list of figures", "list of tables")):
+        return source_content, False, "non_prose_section_preserved"
+
+    original = source_content.strip()
+    if len(original) < 180:
+        return source_content, False, "section_too_short"
+    chunks = _split_final_edit_chunks(original)
+    if not chunks:
+        return source_content, False, "empty_section"
+
+    revised_chunks = []
+    for chunk in chunks:
+        edit_prompt = (
+            "TASK: EDIT THE EXISTING ACADEMIC TEXT BELOW FOR CLARITY AND READABILITY. "
+            "This is a careful copy-edit, NOT a new writing task.\n\n"
+            "STRICT RULES:\n"
+            "1. Edit the supplied passage itself; do not start from the topic or write a replacement paper.\n"
+            "2. Keep the author's meaning, argument, facts, level of certainty, examples, technical terms, and scope unchanged.\n"
+            "3. Improve awkward wording, sentence flow, clarity, and unnecessary repetition using clear, natural undergraduate academic English.\n"
+            "4. Do not make the writing artificially casual, add deliberate mistakes, or attempt to evade AI-detection systems.\n"
+            "5. Do not add or remove headings, change heading wording/numbering, or rearrange paragraphs.\n"
+            "6. Preserve every citation, reference mention, equation, formula, variable, number, and technical symbol exactly. Do not invent sources, facts, data, findings, examples, or personal experiences.\n"
+            "7. Do not add images, diagrams, charts, figure/table labels, image placeholders, or requests for visuals.\n"
+            "8. Return only the edited passage. If a sentence is already clear, leave it alone.\n\n"
+            f"WHOLE-PAPER SECTION OUTLINE (context only; do not add headings):\n{document_outline[:3500]}\n\n"
+            f"SECTION BEING EDITED: {section_title}\n\n"
+            f"EXISTING TEXT TO EDIT:\n{chunk}"
+        )
+        revised = str(generate_with_groq(edit_prompt, max_tokens=2600) or "").strip()
+        if not _final_edit_structure_is_safe(chunk, revised):
+            # Fail closed for this section: preserve the student's saved original text.
+            return source_content, False, "edit_failed_validation"
+        revised_chunks.append(revised)
+
+    revised_content = "\n\n".join(revised_chunks).strip()
+    if not _final_edit_structure_is_safe(original, revised_content):
+        return source_content, False, "combined_edit_failed_validation"
+    return revised_content, revised_content != original, "edited" if revised_content != original else "unchanged"
+
+
 @app.route("/merge-paper", methods=["POST"])
 def merge_paper():
     data=request.get_json(silent=True) or {}
@@ -2080,6 +2182,8 @@ def merge_paper():
                 return jsonify({"error":"Generate every section in the saved TOC before merging the complete paper."}),409
             cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s ORDER BY order_no",(int(pid),))
             rows=cur.fetchall()
+            cur.execute("SELECT order_no FROM paper_sections WHERE project_id=%s ORDER BY order_no",(int(pid),))
+            row_order_nos=[int(item[0]) for item in cur.fetchall()]
             if not rows:
                 return jsonify({"error":"There is no generated content to merge."}),400
             # The preliminary abstract was necessarily provisional. Replace it now with
@@ -2101,6 +2205,37 @@ def merge_paper():
                     else:
                         logger.warning("Final abstract generated but existing preliminary abstract heading was not found for project %s",pid)
                     break
+            # Final Groq copy-edit: edit the already-generated sections in place.
+            # References, preliminary pages, rich HTML, figures, tables, and user-added images
+            # are preserved. Each prose section is edited in bounded chunks to respect token limits.
+            outline_text = "\n".join(str(row_title or "").strip() for row_title, _ in rows if str(row_title or "").strip())
+            edited_sections = []
+            humanized_count = 0
+            for row_pos, (row_title, row_content) in enumerate(rows):
+                section_order_no = row_order_nos[row_pos]
+                try:
+                    revised_content, was_edited, edit_status = _groq_edit_existing_section(
+                        row_title, row_content, outline_text
+                    )
+                except Exception as edit_error:
+                    # Keep the complete original paper mergeable if the final edit call fails.
+                    logger.warning("Groq final edit failed for project %s section %s: %s", pid, row_title, str(edit_error)[:180])
+                    revised_content, was_edited, edit_status = row_content, False, "groq_error"
+                if was_edited:
+                    rows[row_pos] = (row_title, revised_content)
+                    humanized_count += 1
+                    edited_sections.append({
+                        "order_no": section_order_no,
+                        "title": str(row_title or ""),
+                        "content": revised_content,
+                    })
+                    cur.execute(
+                        "UPDATE paper_sections SET content_text=%s,word_count=%s,updated_at=CURRENT_TIMESTAMP WHERE project_id=%s AND order_no=%s",
+                        (revised_content, len(content_plain_text(revised_content).split()), int(pid), section_order_no),
+                    )
+                elif edit_status not in {"rich_content_preserved", "non_prose_section_preserved", "section_too_short", "empty_section", "unchanged"}:
+                    logger.warning("Final Groq edit skipped for project %s section %s: %s", pid, row_title, edit_status)
+
             chunks=[]
             toc_inserted=False
             for row_index,(title,content) in enumerate(rows):
@@ -2129,8 +2264,19 @@ def merge_paper():
             cur.execute("UPDATE paper_projects SET merged=TRUE,merged_content=%s,updated_at=CURRENT_TIMESTAMP WHERE id=%s AND user_id=%s",
                         (merged_content,int(pid),int(uid)))
         conn.commit()
-        return jsonify({"message":"Paper merged into one document. Inline Edit is now disabled for this merged file.",
-                        "merged":True,"merged_content":merged_content,"title":"Complete Term Paper","final_abstract_updated":preliminary_updated}),200
+        if humanized_count:
+            merge_message = (
+                f"Paper merged. Groq completed a final readability edit on {humanized_count} section(s); "
+                "the existing paper was edited rather than regenerated. References and rich visual content were preserved."
+            )
+        else:
+            merge_message = (
+                "Paper merged. Groq could not safely edit any eligible prose sections, so the original saved text was preserved."
+            )
+        return jsonify({"message":merge_message,
+                        "merged":True,"merged_content":merged_content,"title":"Complete Term Paper",
+                        "final_abstract_updated":preliminary_updated,"humanization_applied":bool(humanized_count),
+                        "humanized_sections":humanized_count,"edited_sections":edited_sections}),200
     except Exception as e:
         _safe_rollback(conn)
         logger.exception("Paper merge failed")
