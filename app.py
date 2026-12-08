@@ -651,11 +651,48 @@ def _appendix_is_warranted(prompt_text, prior_rows):
     return False
 
 
+
+def _normalise_reference_section(content):
+    """Clean reference body: force heading, drop empties, dedupe near-identical entries, renumber."""
+    plain = content_plain_text(content)
+    lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+    body = []
+    seen = set()
+    for ln in lines:
+        if re.match(r"^(references?|bibliography|works cited)\s*$", ln, re.I):
+            continue
+        # strip leading list markers for comparison, keep text
+        core = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", ln).strip()
+        if len(re.findall(r"[A-Za-z]", core)) < 12:
+            continue
+        norm = re.sub(r"[^a-z0-9]", "", core.lower())[:64]
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        body.append(core)
+    if not body:
+        return "References\n"
+    numbered = [f"{i}. {entry}" for i, entry in enumerate(body, 1)]
+    return "References\n\n" + "\n".join(numbered)
+
+
 def _reference_quality_issues(reference_content, prior_rows):
     """Conservative checks: block obvious placeholders/duplicates; warn on unmatched author-year citations."""
     plain = content_plain_text(reference_content)
-    lines = [re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", x).strip() for x in plain.splitlines() if x.strip()]
-    lines = [x for x in lines if not re.match(r"^(references?|bibliography|works cited)\s*$", x, re.I)]
+    raw_lines = [re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", x).strip() for x in plain.splitlines() if x.strip()]
+    lines = []
+    seen_norm = set()
+    for x in raw_lines:
+        if re.match(r"^(references?|bibliography|works cited)\s*$", x, re.I):
+            continue
+        # Drop ultra-short junk fragments that are not real bibliography lines
+        if len(re.findall(r"[A-Za-z]", x)) < 12:
+            continue
+        norm = re.sub(r"[^a-z0-9]", "", x.lower())
+        if not norm or norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+        lines.append(x)
     blocking = []
     if len(lines) < 2:
         blocking.append("fewer than two identifiable reference entries")
@@ -663,12 +700,15 @@ def _reference_quality_issues(reference_content, prior_rows):
         r"\[pages? not specified\]", r"\[author(?: name)? not specified\]",
         r"\[title not specified\]", r"\[publication details? not specified\]",
         r"\b(?:journal name|publisher name|insert doi|add url|author name here)\b",
-        r"\b(?:details unavailable|publication details unavailable)\b"
+        r"\b(?:details unavailable|publication details unavailable)\b",
+        r"\b(?:n\.d\.|no date)\b.*\b(?:n\.p\.|no publisher)\b",
+        r"\[citation needed\]", r"\bTODO\b", r"\bTBD\b",
     ]
     if any(re.search(pattern, plain, re.I) for pattern in placeholder_patterns):
         blocking.append("one or more entries contain unfinished bibliographic placeholders")
-    normalized = [re.sub(r"[^a-z0-9]", "", x.lower()) for x in lines]
-    if len(normalized) != len(set(normalized)):
+    # Exact-line duplicates already removed above; also flag near-duplicates (same first 48 alnum chars)
+    stems = [re.sub(r"[^a-z0-9]", "", x.lower())[:48] for x in lines]
+    if len(stems) != len(set(stems)):
         blocking.append("duplicate reference entries")
 
     # Match common author-year citations against surnames in the reference list.
@@ -1958,10 +1998,18 @@ def pull_next():
                 "Do not claim that a policy, programme, survey, or institution exists unless the completed paper establishes it.\n"
             )
         if re.match(r"^(references?|bibliography|works cited)$", title.strip(), re.I):
-            prompt += ("\n\nREFERENCE SOURCE PRIORITY: Use identifiable academic textbooks and reputable educational websites as the normal reference types, especially university course materials and open textbooks. Do not use journal articles or unrelated research papers unless the student or lecturer explicitly requests them or the topic clearly requires current specialist evidence. Include the exact retrieved URL for online educational resources.\n"
-                       "REFERENCE INTEGRITY RULE: Build the reference list from the verifiable research notes and source URLs supplied with this request, plus sources explicitly cited in the saved chapters. "
-                       "Do not invent authors, publication titles, journal names, dates, volume/issue numbers, page ranges, DOIs, or URLs. Use the requested citation style where specified. "
-                       "Return real reference entries; never return only a heading or a blank page.")
+            prompt += ("\n\nREFERENCE OUTPUT RULES (mandatory):\n"
+                       "Begin with the heading exactly: References\n"
+                       "Return 6–12 distinct, complete bibliography entries as a numbered list (1. 2. 3. …).\n"
+                       "Each entry must be one full line with enough real detail to identify the work (author/title/year or organisation/title/year/URL).\n"
+                       "REFERENCE SOURCE PRIORITY: Prefer identifiable academic textbooks, open textbooks, and reputable educational websites suited to the paper academic level. "
+                       "Do not pad with advanced specialist monographs that do not match the level (for example advanced GR books for a 100-level Newtonian gravity paper). "
+                       "Use journal articles only when the topic truly needs them or the student requested them.\n"
+                       "REFERENCE INTEGRITY RULE: Prefer sources that appear in the research notes, source URLs, or in-text citations of the saved chapters. "
+                       "If research notes are thin, use well-known introductory textbooks/educational pages that genuinely fit the locked topic and academic level — still real works, not invented ones.\n"
+                       "NEVER invent authors, titles, journals, dates, DOIs, ISBNs, or URLs. "
+                       "NEVER output placeholders such as [pages not specified], [author not specified], insert DOI, journal name, or TODO.\n"
+                       "No duplicate entries. No chatbot preface. Return only the References heading and the numbered entries.")
         # Synthesis sections must be grounded in the chapters already generated and saved.
         # A fresh web search at this stage can introduce unrelated claims and recommendations.
         if re.fullmatch(r"(?:conclusion|recommendations?)", title.strip(), re.I):
@@ -2012,16 +2060,34 @@ def pull_next():
         reference_quality_notes = []
         if re.match(r"^(references?|bibliography|works cited)$", title.strip(), re.I):
             # Do not accept placeholder or duplicate entries as finished references.
-            ref_lines = [ln.strip() for ln in content_plain_text(content).splitlines() if ln.strip()]
             prior_reference_context = previous_rows
+            # Normalise: ensure heading, strip empty lines, dedupe near-identical lines before scoring
+            content = _normalise_reference_section(content)
             blocking_issues, citation_warnings = _reference_quality_issues(content, prior_reference_context)
-            if len(ref_lines) < 2 or len(content_plain_text(content).split()) < 45 or blocking_issues:
-                retry_prompt = prompt + "\n\nREFERENCE QUALITY REPAIR: Return complete, distinct, real reference entries for sources actually cited in the saved paper. Remove all template placeholders such as '[pages not specified]'. Do not invent missing publication details. If a detail cannot be verified, omit it rather than inserting a placeholder. Resolve the following detected issues where possible: " + "; ".join(blocking_issues or ["too few complete entries"]) + "."
-                content = _dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(retry_prompt, research)))
+            plain_words = len(content_plain_text(content).split())
+            if blocking_issues or plain_words < 40:
+                retry_prompt = (
+                    prompt
+                    + "\n\nREFERENCE QUALITY REPAIR (strict): Output only a References section. "
+                    + "Start with the heading References. Provide 6–12 numbered, distinct, complete entries. "
+                    + "Each entry needs real identifying detail (author/organisation, title, year; URL if web). "
+                    + "Remove every placeholder such as [pages not specified], [author not specified], insert DOI, journal name, TODO. "
+                    + "Do not invent missing publication details — omit unknown fields instead. "
+                    + "Prefer sources from the research notes and in-text citations; if those are thin, use real introductory textbooks/educational pages that match the locked topic and academic level. "
+                    + "No duplicates, no journals that do not fit the level, no chatbot preface. "
+                    + "Fix: " + "; ".join(blocking_issues or ["too few complete entries"]) + "."
+                )
+                content = _normalise_reference_section(
+                    _dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(retry_prompt, research, max_tokens=1800)))
+                )
                 blocking_issues, citation_warnings = _reference_quality_issues(content, prior_reference_context)
-            ref_lines = [ln.strip() for ln in content_plain_text(content).splitlines() if ln.strip()]
-            if len(ref_lines) < 2 or len(content_plain_text(content).split()) < 35 or blocking_issues:
-                return jsonify({"error":"References still contain incomplete or duplicate entries and were not saved. Your completed chapters remain safe; retry references after checking the available sources.","quality_issues":blocking_issues}),502
+                plain_words = len(content_plain_text(content).split())
+            # Final gate: allow save when we have at least 2 clean entries and no placeholders/dupes
+            if blocking_issues or plain_words < 30:
+                return jsonify({
+                    "error": "References still contain incomplete or duplicate entries and were not saved. Your completed chapters remain safe; retry references after checking the available sources.",
+                    "quality_issues": blocking_issues or ["too few complete reference entries"],
+                }), 502
             reference_quality_notes.extend(citation_warnings)
         quality_notes = list(reference_quality_notes)
         if _chapter_number(title) is not None:
