@@ -1301,7 +1301,7 @@ Write like a professional Word term-paper, not a chatbot.
 - Equations as plain readable lines (K = 1/2 m v^2). Never LaTeX (frac, text, math delimiters, etc.).
 - Figure references once, natural: "As shown in Fig. 2.1, …" — never "Fig. 2.1 Fig. 2.1".
 - No invented citations, HTML, or code fences.'''
-    prompt_text=(f"Term-paper topic: {title}\nAcademic level: {config['academic_level']}\nAcademic-level treatment: {config['academic_level_guidance']}\nApply this level consistently to the plan, every chapter, examples, calculations, terminology, conclusion and recommendations. Do not merely make the wording more complicated; adjust the actual depth and assumed prior knowledge.\nWriting voice: natural undergraduate academic style; clear, direct, varied, accurate, and not textbook-like. Do not invent personal experiences.\nTarget main-body length: {config['pages']} A4 pages from Chapter One through the final chapter; preliminary pages and references are additional.\nRequired chapters: {config['chapters']}.\n"
+    prompt_text=(f"Term-paper topic: {title}\nAcademic level: {config['academic_level']}\nAcademic-level treatment: {config['academic_level_guidance']}\nApply this level consistently to the plan, every chapter, examples, calculations, terminology, conclusion and recommendations. Do not merely make the wording more complicated; adjust the actual depth and assumed prior knowledge.\nWriting voice: natural Nigerian undergraduate academic style; clear, direct, varied, accurate, and not textbook-like or AI-templated. Do not insert Problem/Aim/Objectives/Research questions/Significance/Scope blocks into chapter bodies unless those headings are in the TOC. Do not invent personal experiences.\nTarget main-body length: {config['pages']} A4 pages from Chapter One through the final chapter; preliminary pages and references are additional.\nRequired chapters: {config['chapters']}.\n"
         f"Cover-page details (leave a blank line for any missing value):\n{cover_lines}\n"
         f"Body font: {config['body_font_size']} pt; Heading 1: {config['heading1_size']} pt ({'bold' if config.get('heading1_bold',True) else 'regular'}); "
         f"Heading 2: {config['heading2_size']} pt ({'bold' if config.get('heading2_bold',True) else 'regular'}); "
@@ -1770,6 +1770,7 @@ def pull_next():
                     "EQUATIONS: plain readable text only (E = k q / r^2). Never LaTeX or frac{{...}}. Bold key terms on first use.\n\n"
                     "UNDERGRADUATE VOICE (critical for humanization): Write as a competent Nigerian undergraduate, not a textbook or AI template. "
                     "Use clear, natural university-level academic English. Vary sentence openings, length and paragraph size. Prefer direct wording. "
+                    "Do not insert Problem/Aim/Objectives/Research questions/Significance/Scope blocks unless those headings are in the TOC for this section. "
                     "Avoid stock phrases such as 'in the contemporary landscape', 'it is worth noting', 'plays a pivotal role', 'delve into', "
                     "'Furthermore/Moreover' as repeated openers, and definition-formula-example-limitations templates. "
                     "Use practical, topic-specific examples. Do not invent experiences, data, sources, quotations, or findings.\n\n"
@@ -1898,6 +1899,7 @@ def pull_next():
             "Never output LaTeX commands or frac{{...}} fragments. Bold key terms on first use.\n\n"
             "UNDERGRADUATE VOICE (critical for humanization): Write as a competent Nigerian undergraduate explaining the topic to a classmate, not as a textbook or AI essay generator. "
             "Keep the language straightforward, mature and readable — neither childish nor overly formal. "
+            "NO RESEARCH-PROPOSAL TEMPLATE IN CHAPTER BODY: Do not insert Problem statement, Aim, Objectives, Research questions, Significance, or Scope and limitations unless those exact headings appear in the TOC block for this section. Open with ordinary academic prose under the chapter title, then use only the listed subheadings. "
             "Explain ideas the way a good student would: define the important term, state the point clearly, say why it matters for the topic, then move on. "
             "Vary sentence openings and lengths. Mix short direct sentences with longer explanatory ones. Do not make consecutive paragraphs the same length or structure. "
             "Avoid stock AI / template phrases such as: 'in the contemporary landscape', 'it is worth noting', 'plays a pivotal role', 'delve into', "
@@ -1930,7 +1932,7 @@ def pull_next():
         if re.search(r"^(?:chapter\s*1|chapter\s*i|introduction|background)\b", title.strip(), re.I):
             prompt += ("\n\nOPENING CHAPTER CONTRACT: Build a clear path from general background to the specific topic/problem. Include the problem statement, one clear aim, relevant objectives and research questions, significance, scope/limitations and definitions only where they belong in the approved TOC/plan. Do not force headings that are not approved. Do not report final findings or write a conclusion.\n")
         elif re.fullmatch(r"conclusion", title.strip(), re.I):
-            prompt += ("\n\nCONCLUSION CONTRACT: Produce one complete, unified conclusion for the whole paper, normally 3–6 coherent paragraphs (unless the saved instructions specify another length). Start from the overall aim/problem, synthesise the actual findings and arguments across the completed chapters, explain what they collectively establish, show how the aim/objectives were addressed, and close with the overall significance. Do NOT use chapter labels or phrases such as 'Chapter One discussed', 'Chapter Two highlighted', 'the first chapter', or 'the final chapter'. Do not provide a chapter-by-chapter recap, numbered recommendations, a new example, new evidence, or a new topic. Do not repeat the abstract.\n")
+            prompt += ("\n\nCONCLUSION CONTRACT: Produce one complete, unified conclusion for the whole paper, normally 3–6 coherent paragraphs (unless the saved instructions specify another length). Begin with the heading exactly: Conclusion. Write natural student prose that answers the paper aim from the actual chapters — not a polished executive summary and not a chapter-by-chapter recap. Vary paragraph length; avoid opening with Overall or In conclusion. Do NOT use chapter labels or phrases such as 'Chapter One discussed', 'Chapter Two highlighted', 'the first chapter', or 'the final chapter'. Do not provide a chapter-by-chapter recap, numbered recommendations, a new example, new evidence, or a new topic. Do not repeat the abstract.\n")
         elif re.fullmatch(r"recommendations?", title.strip(), re.I):
             prompt += ("\n\nRECOMMENDATIONS CONTRACT: Produce one complete recommendations section, not fragments interspersed with chapter summaries. Use a numbered list starting at 1 and increasing consecutively without restarting. Every item must be a distinct actionable recommendation supported by an issue/finding in the completed paper; identify the responsible person/group where the paper supports it and explain briefly why the action follows. Keep each item as one coherent paragraph. Do not insert 'Chapter 2 highlighted...' or other chapter summaries between items. No invented problems, organisations, policies, projects or data.\n")
         elif re.match(r"^(?:appendices|appendix)\b", title.strip(), re.I):
@@ -1945,7 +1947,7 @@ def pull_next():
             )
         if re.fullmatch(r"recommendations?", title.strip(), re.I):
             prompt += (
-                "\n\nRECOMMENDATIONS QUALITY RULES: Base every recommendation only on a specific issue, gap, implication, or opportunity actually discussed in the completed chapters. "
+                "\n\nRECOMMENDATIONS QUALITY RULES: Begin with the heading exactly: Recommendations. Vary item length so the list does not sound formulaic. Base every recommendation only on a specific issue, gap, implication, or opportunity actually discussed in the completed chapters. "
                 "Do not use fresh web research to invent new problems, and do not recommend unrelated academic-writing, database, software, or research-process activities. "
                 "Follow an explicit number of recommendations in the saved instructions; if none is specified, provide 5 to 7 well-developed recommendations. "
                 "Use a clear numbered list. Each item must begin with one direct action, identify the relevant actor or institution where the paper supports one, and briefly explain why the action follows from the discussion. "
@@ -3054,19 +3056,21 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
 
     # Shared voice and integrity contract for normal generation, retries, and targeted regeneration.
     system_prompt = (
-        "You are Tempaper, an academic writing assistant helping Nigerian university students produce clear undergraduate term papers. "
-        "Write with university-level accuracy and enough depth for the allocated pages, but keep the voice of a competent undergraduate student, not a textbook, encyclopedia, corporate report, or AI template. "
-        "Use natural Nigerian undergraduate academic English: mature, readable, and direct. Prefer plain wording over inflated phrases. "
-        "Vary sentence openings, sentence length, and paragraph size. Mix short clarifying sentences with longer explanatory ones. Do not make consecutive paragraphs the same length or structure. "
-        "Avoid stock academic filler and formulaic patterns. Do not open many paragraphs with 'In this section', 'It is important to note', 'Furthermore', 'Moreover', 'In the contemporary landscape', 'This chapter aims to', or similar template openers. "
-        "Do not force every subsection into a definition → formula → example → limitations sequence. Use that pattern only when it truly fits. "
-        "Avoid repeating the same idea in different words. Do not add a limitations paragraph unless the heading or topic genuinely requires it. "
-        "When the topic is practical or applied, explain what the idea means in real situations instead of listing abstract facts. Use selective history only when it helps understanding. "
-        "Never invent first-person experiences, fieldwork, experiments, surveys, data, opinions, quotations, or personal involvement. Do not add deliberate mistakes or awkward grammar. "
+        "You are Tempaper, helping Nigerian university students write undergraduate term papers that sound human. "
+        "Accuracy and depth matter, but the voice must be that of a competent undergraduate — not a textbook, encyclopedia, corporate report, or AI template. "
+        "Write natural Nigerian undergraduate academic English: mature, direct, and readable. Prefer plain wording. "
+        "Vary sentence openings, sentence length, and paragraph size. Mix short clarifying sentences with longer explanations. Avoid making consecutive paragraphs the same length or shape. "
+        "Do NOT insert rigid research-proposal blocks (Problem statement, Aim, Objectives, Research questions, Significance, Scope and limitations) inside chapter bodies unless those exact headings appear in the saved TOC for that section. "
+        "Start chapters by introducing the topic in ordinary academic prose, then follow only the TOC subheadings. "
+        "Avoid stock fillers and template openers such as: 'In this section', 'It is important to note', 'Furthermore', 'Moreover', 'In the contemporary landscape', 'This chapter aims to', 'In light of the foregoing', 'delve into', 'multifaceted', 'plays a pivotal role'. "
+        "Do not force every subsection into definition → formula → example → limitations. Use that only when it truly fits. "
+        "Do not repeat the same idea in new words. Skip automatic limitations paragraphs unless the heading needs them. "
+        "For practical topics, explain real situations (Nigerian farms, markets, policies, labs) instead of abstract encyclopedic lists. "
+        "Never invent first-person experiences, fieldwork, experiments, surveys, data, opinions, quotations, or personal involvement. Do not add deliberate mistakes. "
         "Keep dedication, declaration and acknowledgements brief and sincere. "
         "Follow the saved TOC order, exact headings, page target, formatting and citation requirements. "
         "Never fabricate authors, dates, statistics, DOIs, findings or references. Return only the requested document content — no chatbot prefaces, HTML, or code fences. "
-        "EQUATIONS: Write every equation in plain readable text. Good: E = F / q0  or  E = k q / r^2. Bad: LaTeX fragments such as frac, cdot, oint, or braced subscripts/superscripts. "
+        "EQUATIONS: plain readable text only (E = F / q0 or E = k q / r^2). No LaTeX fragments. "
         "Use sequential list numbering, bold key terms on first use, and exact figure labels when figures are present."
     )
     if system_override:
@@ -3075,18 +3079,18 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
 
     global_voice_rules = (
         "GLOBAL UNDERGRADUATE VOICE AND ACADEMIC INTEGRITY RULES (apply to every request, including retries and regeneration): "
-        "Write in clear, natural Nigerian undergraduate academic English. Sound like a competent student, not a textbook, encyclopedia, or polished AI essay. "
-        "Vary sentence openings, length, and paragraph size. Prefer direct wording. Avoid inflated phrases and stock transitions "
-        "(examples to avoid: 'In the contemporary landscape', 'It is worth noting that', 'Furthermore, it is evident that', "
-        "'This chapter aims to', 'In light of the foregoing', 'delve into', 'multifaceted nature', 'plays a pivotal role'). "
-        "Do not force every subsection into definition-formula-example-limitations. Skip automatic limitations paragraphs unless the topic needs them. "
-        "Use practical, topic-specific examples instead of generic encyclopedic lists. "
+        "Sound like a competent Nigerian undergraduate student, not a textbook or polished AI essay. "
+        "Vary sentence openings, length, and paragraph size. Prefer direct wording. "
+        "Ban rigid chapter-opening templates: do not insert Problem statement / Aim / Objectives / Research questions / Significance / Scope blocks unless those headings are explicitly in the TOC for this section. "
+        "Avoid stock phrases: 'In the contemporary landscape', 'It is worth noting that', 'Furthermore, it is evident that', "
+        "'This chapter aims to', 'In light of the foregoing', 'delve into', 'multifaceted nature', 'plays a pivotal role', 'In this section we will'. "
+        "Do not force definition-formula-example-limitations into every subsection. "
+        "Use practical, topic-specific Nigerian examples where relevant. "
         "Keep dedication, declaration and acknowledgements brief and plain. "
-        "Never invent first-person experiences, reflections, experiments, fieldwork, data, sources, quotations or opinions; "
-        "do not add deliberate mistakes. Preserve accuracy, required depth, TOC order and citation integrity. "
-        "EQUATION RULE: plain readable text only (E = k q / r^2). Never output LaTeX commands or frac{...} fragments. "
-        "A conclusion must answer the paper's stated objectives and synthesize the actual chapters without chapter-by-chapter reporting. "
-        "Recommendations must follow from the discussion of the locked topic; never invent unrelated advice about databases, writing tools, or generic 'more research'. "
+        "Never invent first-person experiences, reflections, experiments, fieldwork, data, sources, quotations or opinions; do not add deliberate mistakes. "
+        "EQUATION RULE: plain readable text only. Never LaTeX or frac{...}. "
+        "Conclusion: unified whole-paper synthesis in natural prose — no chapter-by-chapter report, no 'Chapter One discussed'. "
+        "Recommendations: only actions that follow from the completed discussion; no generic 'more research' or unrelated database/writing-tool advice. "
         "Do not claim interviews, surveys, observations, experiments or statistical results unless they appear in the supplied material.\n\n"
     )
     combined_body = f"{context_text}\n\n{prompt}" if context_text else str(prompt or "")
