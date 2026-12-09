@@ -65,6 +65,141 @@ CORS(
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
+# --- Central writing rules (single source of truth) ---
+_WRITING_RULES = None
+_WRITING_RULES_PATHS = [
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "writing_rules.json"),
+    os.path.join(os.getcwd(), "writing_rules.json"),
+    "/home/workdir/artifacts/writing_rules.json",
+]
+# Optional: host writing_rules.json on the frontend and point the API at it.
+# Example: WRITING_RULES_URL=https://monkeyscout.cv/writing_rules.json
+_WRITING_RULES_URLS = [
+    os.environ.get("WRITING_RULES_URL", "").strip(),
+    "https://monkeyscout.cv/writing_rules.json",
+    "https://www.monkeyscout.cv/writing_rules.json",
+    "https://odogid101-cmd.github.io/writing_rules.json",
+]
+
+def load_writing_rules(force=False):
+    """Load consolidated natural-writing rules from disk or frontend URL."""
+    global _WRITING_RULES
+    if _WRITING_RULES is not None and not force:
+        return _WRITING_RULES
+    data = {}
+    # 1) Local file next to the backend (best for production)
+    for p in _WRITING_RULES_PATHS:
+        try:
+            if os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                logger.info("Loaded writing rules from file %s (v%s)", p, data.get("version"))
+                break
+        except Exception as e:
+            logger.warning("Could not load writing rules from %s: %s", p, e)
+    # 2) Frontend-hosted JSON (when file is only in the frontend folder)
+    if not data:
+        for url in _WRITING_RULES_URLS:
+            if not url:
+                continue
+            try:
+                resp = requests.get(url, timeout=12)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict) and data.get("voice"):
+                        logger.info("Loaded writing rules from URL %s (v%s)", url, data.get("version"))
+                        break
+                    data = {}
+            except Exception as e:
+                logger.warning("Could not load writing rules from %s: %s", url, str(e)[:120])
+    if not data:
+        logger.warning("writing_rules.json not found on disk or frontend — using built-in minimal rules")
+        data = {
+            "version": 0,
+            "voice": ["Write as a competent Nigerian undergraduate; clear, direct, natural."],
+            "anti_ai_signs": ["Avoid pivotal/crucial/delve/tapestry/Overall/It is worth noting."],
+            "chapter_rules": ["No Aim/Objectives/RQ blocks unless those headings are in the TOC."],
+            "integrity": ["Never invent sources, data, or personal experiences."],
+            "vocabulary": {},
+            "phrases": {},
+            "vocabulary_prompt_rule": "Prefer natural academic wording; keep technical terms when needed.",
+            "end_matter": {},
+            "additional_signs": [],
+        }
+    _WRITING_RULES = data
+    return _WRITING_RULES
+
+
+def build_system_writing_prompt():
+    """Compact system prompt assembled from writing_rules.json."""
+    r = load_writing_rules()
+    parts = [
+        "You are Tempaper, helping Nigerian university students write undergraduate term papers that sound human.",
+        "VOICE:",
+        *[f"- {x}" for x in r.get("voice") or []],
+        "ANTI-AI SIGNS:",
+        *[f"- {x}" for x in r.get("anti_ai_signs") or []],
+        "CHAPTER RULES:",
+        *[f"- {x}" for x in r.get("chapter_rules") or []],
+        "INTEGRITY:",
+        *[f"- {x}" for x in r.get("integrity") or []],
+    ]
+    if r.get("additional_signs"):
+        parts.append("ALSO AVOID:")
+        parts.extend(f"- {x}" for x in r["additional_signs"])
+    if r.get("vocabulary_prompt_rule"):
+        parts.append(str(r["vocabulary_prompt_rule"]))
+    # Compact vocabulary hints (not a full dump)
+    vocab = r.get("vocabulary") or {}
+    if vocab:
+        samples = []
+        for k, alts in list(vocab.items())[:40]:
+            if isinstance(alts, list) and alts:
+                samples.append(f"{k}→{alts[0]}")
+        if samples:
+            parts.append("Prefer natural wording where meaning allows (examples): " + "; ".join(samples) + ".")
+    return "\n".join(parts)
+
+
+def build_global_voice_rules_prefix():
+    """Short per-request prefix so every generation applies the same rules."""
+    r = load_writing_rules()
+    em = r.get("end_matter") or {}
+    bits = [
+        "APPLY NATURAL ACADEMIC WRITING RULES (from writing_rules.json) to this entire response.",
+        "Sound like a competent Nigerian undergraduate — not AI template prose.",
+    ]
+    for key in ("conclusion", "recommendations", "references"):
+        items = em.get(key) or []
+        if items:
+            bits.append(key.upper() + ": " + " ".join(items))
+    return " ".join(bits) + "\n\n"
+
+
+def build_section_rule_hint(section_title=""):
+    """Tiny section-specific reminder pulled from central rules."""
+    r = load_writing_rules()
+    title = str(section_title or "").strip().lower()
+    em = r.get("end_matter") or {}
+    if re.match(r"^conclusions?$", title):
+        return "SECTION RULES: " + " ".join(em.get("conclusion") or [])
+    if re.match(r"^recommendations?$", title):
+        return "SECTION RULES: " + " ".join(em.get("recommendations") or [])
+    if re.match(r"^(references?|bibliography|works cited)$", title):
+        return "SECTION RULES: " + " ".join(em.get("references") or [])
+    if _chapter_number(section_title) is not None:
+        return "SECTION RULES: " + " ".join(r.get("chapter_rules") or [])
+    return ""
+
+
+@app.route("/api/writing-rules", methods=["GET"])
+def api_writing_rules():
+    """Public rules document for the dashboard / student guide."""
+    rules = load_writing_rules()
+    return jsonify({"ok": True, "rules": rules}), 200
+
+
 import psycopg2
 from psycopg2 import pool
 import requests
@@ -450,6 +585,10 @@ def init_workflow_db():
         if conn: release_db(conn)
 
 init_workflow_db()
+try:
+    load_writing_rules()
+except Exception:
+    pass
 
 
 
@@ -3491,6 +3630,23 @@ def _postprocess_generated_prose(text):
         (r"(?i)\bit is (?:also )?worth noting that\b", "Note that"),
         (r"(?i)\bit is important to note that\b", "Note that"),
     ]
+    # Extend soft cleanups from central writing_rules.json phrase map
+    try:
+        rules = load_writing_rules()
+        for bad, alts in (rules.get("phrases") or {}).items():
+            if not bad or not alts:
+                continue
+            repl = alts[0]
+            replacements.append((re.compile(re.escape(bad), re.I), repl))
+        for bad, alts in (rules.get("vocabulary") or {}).items():
+            # Only high-risk AI tokens — avoid over-replacing academic vocabulary
+            if bad.lower() not in {"delve", "underscore", "showcase", "leverage", "utilize", "multifaceted", "paramount", "pivotal", "crucial", "foster", "harness", "elucidate", "synergy"}:
+                continue
+            if not alts:
+                continue
+            replacements.append((re.compile(r"\b" + re.escape(bad) + r"\b", re.I), alts[0]))
+    except Exception:
+        pass
     for pattern, repl in replacements:
         s = re.sub(pattern, repl, s)
     s = re.sub(r"\n{3,}", "\n\n", s)
@@ -3501,58 +3657,12 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
     if not _groq_clients:
         raise RuntimeError("GROQ_API_KEY missing - get free key at console.groq.com")
 
-    # Shared voice and integrity contract for normal generation, retries, and targeted regeneration.
-    system_prompt = (
-        "You are Tempaper, helping Nigerian university students write undergraduate term papers that sound human. "
-        "Accuracy and depth matter, but the voice must be that of a competent undergraduate — not a textbook, encyclopedia, corporate report, or AI template. "
-        "Write natural Nigerian undergraduate academic English: mature, direct, and readable. Prefer plain wording. "
-        "Vary sentence openings, sentence length, and paragraph size. Mix short clarifying sentences with longer explanations. "
-        "Do NOT insert rigid research-proposal blocks (Problem statement, Aim, Objectives, Research questions, Significance, Scope and limitations) inside chapter bodies unless those exact headings appear in the saved TOC for that section. "
-        "Start chapters with ordinary academic prose under the chapter title, then follow only the TOC subheadings. "
-        "AVOID AI-WRITING SIGNS (mandatory — drawn from common LLM habits; do not use these patterns): "
-        "1) Inflated significance language: do not call ordinary points pivotal, crucial, vital, a testament, indelible, transformative, or say they mark a shift, reflect a broader movement, or set the stage. State the point plainly. "
-        "2) Trailing -ing filler clauses: do not tack on phrases such as emphasizing..., highlighting..., underscoring..., reflecting..., contributing to..., fostering..., showcasing... after a fact. End the sentence when the fact is stated. "
-        "3) Forced rule-of-three lists of adjectives or abstract nouns (innovative, transformative, and groundbreaking). Use only the words that are needed. "
-        "4) Contrast templates such as not just X, but Y / not merely X, but also Y unless the contrast is genuinely necessary and specific. "
-        "5) AI vocabulary clusters — avoid these words/phrases unless unavoidable in a technical sense: delve, tapestry, pivotal, underscore/underscores, foster, testament, intricate, landscape (figurative), vibrant, showcasing, robust (figurative), meticulous, evolving landscape, in the contemporary landscape, it is worth noting, it is important to note. "
-        "6) Vague attribution: do not write experts say, studies show, research has shown, industry reports, it has been noted unless you name a real, checkable source already supplied in the research notes. "
-        "7) Section-ending editorial formulas: avoid In summary, In conclusion, Overall, Importantly, Notably as paragraph openers. Close sections with the last real point, not a polished wrap-up slogan. "
-        "8) Promotional or brochure tone: no breathtaking, clean and modern, nested in the heart of, or similar marketing language. "
-        "9) Chatbot leftovers: never write I hope this helps, as of my last knowledge update, here is your paper, or any meta commentary. "
-        "Do not force every subsection into definition → formula → example → limitations. Use that only when it truly fits. "
-        "For practical topics, use concrete Nigerian situations (farms, markets, campuses, labs, local engineering) instead of abstract encyclopedic lists. "
-        "Never invent first-person experiences, fieldwork, experiments, surveys, data, opinions, quotations, or personal involvement. Do not add deliberate mistakes. "
-        "Keep dedication, declaration and acknowledgements brief and sincere. "
-        "Follow the saved TOC order, exact headings, page target, formatting and citation requirements. "
-        "Never fabricate authors, dates, statistics, DOIs, findings or references. Return only the requested document content — no chatbot prefaces, HTML, or code fences. "
-        "EQUATIONS: plain readable text only (E = F / q0 or E = k q / r^2). No LaTeX fragments. "
-        "Use sequential list numbering, bold key terms on first use, and exact figure labels when figures are present."
-    )
+    # Shared voice and integrity contract from writing_rules.json (single source of truth).
+    system_prompt = build_system_writing_prompt()
     if system_override:
-        # Keep task-specific constraints (for example, JSON-only editing) while appending the shared integrity rules.
         system_prompt = str(system_override) + "\n\n" + system_prompt
 
-    global_voice_rules = (
-        "GLOBAL UNDERGRADUATE VOICE AND ACADEMIC INTEGRITY RULES (apply to every request, including retries and regeneration): "
-        "Sound like a competent Nigerian undergraduate student, not a textbook or polished AI essay. "
-        "Vary sentence openings, length, and paragraph size. Prefer direct wording. "
-        "Ban rigid chapter-opening templates: do not insert Problem statement / Aim / Objectives / Research questions / Significance / Scope blocks unless those headings are explicitly in the TOC for this section. "
-        "AVOID AI-WRITING SIGNS: no inflated significance (pivotal, crucial, testament, marks a shift, evolving landscape); "
-        "no trailing -ing fillers (emphasizing, highlighting, underscoring, fostering, showcasing); "
-        "no forced rule-of-three adjective stacks; no 'not just X, but Y' templates; "
-        "no AI vocabulary clusters (delve, tapestry, underscore, foster, intricate, vibrant, meticulous, robust as hype); "
-        "no vague 'experts say/studies show' without a named supplied source; "
-        "no section openers/closers such as In summary, Overall, It is worth noting, It is important to note; "
-        "no promotional brochure tone; no chatbot phrases. "
-        "Do not force definition-formula-example-limitations into every subsection. "
-        "Use practical, topic-specific Nigerian examples where relevant. "
-        "Keep dedication, declaration and acknowledgements brief and plain. "
-        "Never invent first-person experiences, reflections, experiments, fieldwork, data, sources, quotations or opinions; do not add deliberate mistakes. "
-        "EQUATION RULE: plain readable text only. Never LaTeX or frac{...}. "
-        "Conclusion: unified whole-paper synthesis in natural prose — no chapter-by-chapter report, no 'Chapter One discussed', no Overall/In conclusion opener. "
-        "Recommendations: only actions that follow from the completed discussion; vary item length; no generic 'more research' or unrelated tool/database advice. "
-        "Do not claim interviews, surveys, observations, experiments or statistical results unless they appear in the supplied material.\n\n"
-    )
+    global_voice_rules = build_global_voice_rules_prefix()
     combined_body = f"{context_text}\n\n{prompt}" if context_text else str(prompt or "")
     final_prompt = _bound_groq_prompt(global_voice_rules + combined_body)
 
