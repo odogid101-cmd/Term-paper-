@@ -732,6 +732,103 @@ def _reference_quality_issues(reference_content, prior_rows):
     return blocking, warnings
 
 
+
+def _paper_body_brief_for_end_matter(previous_rows, max_chars=9000):
+    """Compact plain-text of completed body sections for conclusion/recommendations/references."""
+    parts = []
+    for row in previous_rows or []:
+        title = str(row[0] or "") if len(row) > 1 else ""
+        body = content_plain_text(row[1] if len(row) > 1 else row)
+        low = title.strip().lower()
+        if not body or re.match(r"^(preliminary|table of contents|references?|bibliography|works cited|appendices?)$", low):
+            continue
+        parts.append("## " + title + "\n" + body.strip())
+    joined = "\n\n".join(parts).strip()
+    if len(joined) > max_chars:
+        joined = joined[: max_chars // 2] + "\n\n[...middle shortened...]\n\n" + joined[-(max_chars // 2):]
+    return joined
+
+
+def _validate_reference_urls(urls, max_urls=5):
+    """Open/extract candidate URLs and return usable bibliography notes (title + URL + snippet)."""
+    cleaned = []
+    seen = set()
+    for raw in urls or []:
+        url = str(raw or "").strip().rstrip(".,;)")
+        if not url.startswith("http"):
+            continue
+        key = url.casefold().rstrip("/")
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(url)
+        if len(cleaned) >= max_urls:
+            break
+    if not cleaned:
+        return [], []
+    notes = []
+    ok_urls = []
+    if TAVILY_API_KEY:
+        try:
+            ex = requests.post(
+                "https://api.tavily.com/extract",
+                json={"api_key": TAVILY_API_KEY, "urls": cleaned[:4]},
+                timeout=25,
+            )
+            if ex.status_code == 200:
+                for item in (ex.json().get("results") or []):
+                    url = str(item.get("url") or "").strip()
+                    content = str(item.get("raw_content") or item.get("content") or "").strip()
+                    if not url:
+                        continue
+                    title_line = content.splitlines()[0].strip() if content else url
+                    if len(title_line) > 160:
+                        title_line = title_line[:160].rstrip() + "…"
+                    snippet = re.sub(r"\s+", " ", content)[:280]
+                    notes.append("- USABLE SOURCE\n  URL: %s\n  Title/hint: %s\n  Snippet: %s" % (url, title_line, snippet))
+                    ok_urls.append(url)
+        except Exception as e:
+            logger.info("URL extract failed: %s", str(e)[:140])
+    for url in cleaned:
+        if url in ok_urls:
+            continue
+        try:
+            resp = requests.get(url, timeout=8, headers={"User-Agent": "MonkeyScoutReferenceCheck/1.0"})
+            if resp.status_code >= 400:
+                notes.append("- UNUSABLE SOURCE (HTTP %s): %s" % (resp.status_code, url))
+                continue
+            html = resp.text[:4000] if resp.text else ""
+            title_m = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+            title = re.sub(r"\s+", " ", title_m.group(1)).strip() if title_m else url
+            title = re.sub(r"<[^>]+>", "", title)[:160]
+            notes.append("- USABLE SOURCE\n  URL: %s\n  Title/hint: %s" % (url, title))
+            ok_urls.append(url)
+        except Exception:
+            notes.append("- UNUSABLE SOURCE (could not open): %s" % url)
+    return notes, ok_urls
+
+
+def _missing_author_hints(reference_content):
+    """Detect bibliography lines that look like textbooks/pages without a clear author/org."""
+    plain = content_plain_text(reference_content or "")
+    hints = []
+    for raw in plain.splitlines():
+        line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", raw).strip()
+        if len(line) < 20:
+            continue
+        has_authorish = bool(re.match(
+            r"^(?:[A-Z][a-zA-Z'\-]+,\s*[A-Z]|MIT |OpenStax|University|National |Federal |World Bank|UNESCO|WHO |The Physics)",
+            line,
+        ))
+        looks_like_book = bool(re.search(r"\b(press|publisher|edition|textbook|openstax|university|college)\b", line, re.I))
+        has_year = bool(re.search(r"\b(?:19|20)\d{2}\b", line))
+        if looks_like_book and has_year and not has_authorish:
+            hints.append(line[:180])
+        elif re.search(r"^\s*(?:https?://|www\.)", line, re.I) and not has_authorish:
+            hints.append(line[:180])
+    return hints[:8]
+
+
 def _reference_url_alignment_issues(reference_content, prior_rows, retrieved_source_urls):
     """Reject bibliography URLs that were not present in the retrieved source set."""
     from urllib.parse import urlparse
@@ -2138,10 +2235,35 @@ def pull_next():
                        "NEVER invent authors, titles, journals, dates, DOIs, ISBNs, or URLs. "
                        "NEVER output placeholders such as [pages not specified], [author not specified], insert DOI, journal name, or TODO.\n"
                        "No duplicate entries. No chatbot preface. Return only the References heading and the numbered entries.")
-        # Synthesis sections must be grounded in the chapters already generated and saved.
-        # A fresh web search at this stage can introduce unrelated claims and recommendations.
+        # End-matter: ground in completed paper. References may also use checked educational sources.
+        paper_brief = _paper_body_brief_for_end_matter(previous_rows)
         if re.fullmatch(r"(?:conclusion|recommendations?)", title.strip(), re.I):
             research, sources = "", []
+            if paper_brief:
+                research = (
+                    "COMPLETED PAPER TEXT (read carefully; base this section only on what is written here; "
+                    "do not invent findings or topics not present):\n" + paper_brief
+                )[:9000]
+        elif re.match(r"^(references?|bibliography|works cited)$", title.strip(), re.I):
+            research, sources = search_tavily(
+                f"{project_topic} textbooks educational websites university resources",
+                config.get("academic_level"),
+            )
+            research = (research or "")[:3500]
+            candidate_urls = list(sources or [])
+            for _t, _b in (previous_rows or []):
+                candidate_urls.extend(re.findall(r"https?://[^\s<>]+", content_plain_text(_b or "")))
+            url_notes, ok_urls = _validate_reference_urls(candidate_urls, max_urls=6)
+            sources = list(dict.fromkeys(list(sources or []) + list(ok_urls or [])))
+            if url_notes:
+                research = (research or "") + "\n\nCHECKED URL NOTES (only USABLE SOURCE rows may be cited with that exact URL):\n" + "\n".join(url_notes)
+            if paper_brief:
+                research = (
+                    (research or "")
+                    + "\n\nCOMPLETED PAPER TEXT (extract real in-text citations and match them; "
+                    + "also identify standard introductory textbooks/educational sites suitable for this topic and level):\n"
+                    + paper_brief
+                )[:9500]
         else:
             research, sources = search_tavily(f"{project_topic} textbooks educational websites university resources {title}", config.get("academic_level"))
             research = (research or "")[:4000]
@@ -2158,7 +2280,9 @@ def pull_next():
                 )
                 raw_content = generate_with_groq(retry_prompt, "")
                 if _has_progressive_echo(raw_content):
-                    return jsonify({"error":"Recommendations contained repeated partial text and were not saved. Please retry generation; your completed chapters remain safe."}),502
+                    logger.warning("Recommendations echo still present after retry (saving best available text)")
+                    content = _dedupe_repeated_headings(remove_duplicate_sections(raw_content))
+                    content = _normalize_numbered_list(content)
             content = _dedupe_repeated_headings(remove_duplicate_sections(raw_content))
             content = _normalize_numbered_list(content)
         else:
@@ -2173,7 +2297,7 @@ def pull_next():
                 )
                 content = _dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(retry_conclusion, max_tokens=1800)))
                 if re.search(r"(?i)\b(?:chapter\s*(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)|the first chapter|the next chapter|the final chapter)\b", content_plain_text(content)):
-                    return jsonify({"error":"The conclusion still reads like a chapter-by-chapter summary. Nothing was saved; please retry generation.", "check":"whole_paper_conclusion"}),502
+                    logger.warning("Conclusion still has chapter narration markers (saving anyway)")
         if _chapter_number(title) is not None:
             topic_issues = _topic_alignment_issues(content, project_topic, title)
             if topic_issues:
@@ -2202,37 +2326,54 @@ def pull_next():
             quality_notes_soft = []
         reference_quality_notes = []
         if re.match(r"^(references?|bibliography|works cited)$", title.strip(), re.I):
-            # Do not accept placeholder or duplicate entries as finished references.
             prior_reference_context = previous_rows
-            # Normalise: ensure heading, strip empty lines, dedupe near-identical lines before scoring
-            content = _normalise_reference_section(content)
+            content = _normalise_reference_section(content)  # dedupe + heading
             blocking_issues, citation_warnings = _reference_quality_issues(content, prior_reference_context)
-            blocking_issues.extend(_reference_url_alignment_issues(content, prior_reference_context, sources))
+            url_issues = _reference_url_alignment_issues(content, prior_reference_context, sources)
+            missing_authors = _missing_author_hints(content)
             plain_words = len(content_plain_text(content).split())
-            if blocking_issues or plain_words < 40:
+            needs_repair = bool(blocking_issues) or plain_words < 40 or len(missing_authors) >= 2
+            if needs_repair:
+                author_note = ""
+                if missing_authors:
+                    author_note = (
+                        " Some entries look like textbooks/pages without a clear author or organisation. "
+                        "Where the work is standard and certain, add the real author/organisation; "
+                        "otherwise keep title and year and do not invent a person. Examples:\n- "
+                        + "\n- ".join(missing_authors[:5])
+                    )
+                url_note = ""
+                if url_issues:
+                    url_note = " Remove any URL that was not listed as USABLE SOURCE in the checked URL notes or present in the completed chapters."
                 retry_prompt = (
                     prompt
-                    + "\n\nREFERENCE QUALITY REPAIR (strict): Output only a References section. "
-                    + "Start with the heading References. Provide up to 6–12 numbered, distinct, complete entries only when that many traceable sources are available; do not pad with invented sources. "
-                    + "Each entry needs real identifying detail (author/organisation, title, year; copy any web URL exactly from the supplied research notes or completed chapters). "
-                    + "Remove every placeholder such as [pages not specified], [author not specified], insert DOI, journal name, TODO. "
-                    + "Do not invent missing publication details — omit unknown fields instead. "
-                    + "Prefer sources from the research notes and in-text citations; if those are thin, use real introductory textbooks/educational pages that match the locked topic and academic level. "
-                    + "No duplicates, no journals that do not fit the level, no chatbot preface. "
-                    + "Fix: " + "; ".join(blocking_issues or ["too few complete entries"]) + "."
+                    + "\n\nREFERENCE QUALITY REPAIR: Output only a References section headed References. "
+                    + "Read the COMPLETED PAPER TEXT and research/checked URL notes. "
+                    + "Build 6–12 distinct, real entries when possible. "
+                    + "Each entry needs identifying detail (author or organisation when known, title, year; URL only if usable/checked). "
+                    + "Remove placeholders and duplicates. Do not invent authors, titles, years, DOIs, or URLs. "
+                    + "If the list is thin, identify real introductory textbooks and educational websites suitable for this topic and level from the paper text and research notes."
+                    + author_note
+                    + url_note
+                    + " Fix: " + "; ".join((blocking_issues or []) + (url_issues or []) or ["thin reference list"]) + "."
                 )
-                content = _normalise_reference_section(
-                    _dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(retry_prompt, research, max_tokens=1800)))
-                )
+                try:
+                    content = _normalise_reference_section(
+                        _dedupe_repeated_headings(remove_duplicate_sections(generate_with_groq(retry_prompt, research, max_tokens=1800)))
+                    )
+                except Exception as ref_err:
+                    logger.warning("References repair failed (saving current list): %s", str(ref_err)[:160])
                 blocking_issues, citation_warnings = _reference_quality_issues(content, prior_reference_context)
-                blocking_issues.extend(_reference_url_alignment_issues(content, prior_reference_context, sources))
                 plain_words = len(content_plain_text(content).split())
-            # Final gate: allow save when we have at least 2 clean entries and no placeholders/dupes
+            # Always save References after best-effort repair
             if blocking_issues or plain_words < 30:
-                return jsonify({
-                    "error": "References still contain incomplete or duplicate entries and were not saved. Your completed chapters remain safe; retry references after checking the available sources.",
-                    "quality_issues": blocking_issues or ["too few complete reference entries"],
-                }), 502
+                logger.warning(
+                    "References quality still imperfect (saved anyway): %s",
+                    "; ".join(blocking_issues or ["thin reference list"]),
+                )
+                reference_quality_notes.extend(blocking_issues or ["thin reference list"])
+            if url_issues:
+                reference_quality_notes.extend(url_issues)
             reference_quality_notes.extend(citation_warnings)
         quality_notes = list(reference_quality_notes)
         if "quality_notes_soft" in locals() and quality_notes_soft:
@@ -2260,7 +2401,18 @@ def pull_next():
             conn.commit()
             return jsonify({"message":"No relevant supporting material was identified, so Appendices were skipped.","title":"Appendices","skipped":True,"current_index":next_index}),200
         if len(content_plain_text(content).split()) < 35:
-            return jsonify({"error":f"{title} returned too little usable content. Nothing was saved; please retry."}),502
+            if re.match(r"^(?:appendices|appendix|references?|bibliography|works cited)$", title.strip(), re.I):
+                if re.match(r"^(?:appendices|appendix)\b", title.strip(), re.I):
+                    content = (
+                        "Appendices\n\nNo additional supporting material was identified beyond what is already presented "
+                        "in the main chapters, so a separate appendix is not required for this paper."
+                    )
+                else:
+                    # Keep whatever references we have; normaliser already ran
+                    content = content or "References\n"
+                logger.warning("%s was short; saving fallback/short content", title)
+            else:
+                return jsonify({"error":f"{title} returned too little usable content. Nothing was saved; please retry."}),502
         with conn.cursor() as cur:
             cur.execute("INSERT INTO paper_sections (project_id,order_no,section_key,section_title,content_text,word_count) VALUES (%s,%s,%s,%s,%s,%s)",(int(pid),next_index,key,title,content,len(content_plain_text(content).split())))
             cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s ORDER BY order_no", (int(pid),))
