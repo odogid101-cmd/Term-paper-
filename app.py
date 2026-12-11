@@ -2037,6 +2037,7 @@ def pull_next():
                     "DOCUMENT QUALITY CONTRACT (mandatory): Output only the requested section body. Keep exact saved headings and sequential list numbering. "
                     "EQUATIONS: plain readable text only (E = k q / r^2). Never LaTeX or frac{{...}}. Bold key terms on first use.\n\n"
                     "UNDERGRADUATE VOICE (critical for humanization): Write as a competent Nigerian undergraduate, not a textbook or AI template. "
+                    "Target voice: a capable first-year student who used AI for research/structure then rewrote most of the prose. "
                     "Use clear, natural university-level academic English. Vary sentence openings, length and paragraph size. Prefer direct wording. "
                     "Do not insert Problem/Aim/Objectives/Research questions/Significance/Scope blocks unless those headings are in the TOC for this section. "
                     "Avoid AI-writing signs: no pivotal/crucial/testament language, no trailing emphasizing/highlighting clauses, no Overall/In summary openers, no vague experts-say, no delve/tapestry/foster hype. "
@@ -2171,6 +2172,7 @@ def pull_next():
             "Never output LaTeX commands or frac{{...}} fragments. Bold key terms on first use.\n\n"
             "UNDERGRADUATE VOICE (critical for humanization): Write as a competent Nigerian undergraduate explaining the topic to a classmate, not as a textbook or AI essay generator. "
             "Keep the language straightforward, mature and readable — neither childish nor overly formal. "
+            "TARGET: a capable first-year student who used AI for research and structure, then rewrote most of the prose. "
             "NO RESEARCH-PROPOSAL TEMPLATE IN CHAPTER BODY: Do not insert Problem statement, Aim, Objectives, Research questions, Significance, or Scope and limitations unless those exact headings appear in the TOC block for this section. Open with ordinary academic prose under the chapter title, then use only the listed subheadings. "
             "Also avoid AI-writing signs in this section: no pivotal/crucial/testament/evolving landscape phrasing; no trailing emphasizing/highlighting/underscoring clauses; no In summary/Overall/It is worth noting openers; no vague experts-say claims; no delve/tapestry/foster hype vocabulary. "
             "Explain ideas the way a good student would: define the important term, state the point clearly, say why it matters for the topic, then move on. "
@@ -2413,6 +2415,22 @@ def pull_next():
                 logger.warning("%s was short; saving fallback/short content", title)
             else:
                 return jsonify({"error":f"{title} returned too little usable content. Nothing was saved; please retry."}),502
+        # Heavy human-rewrite pass: first draft → student-voice rewrite → then save.
+        # Skip non-prose end matter; fail-soft so a rewrite error never blocks a usable section.
+        try:
+            rewritten, was_rewritten, rewrite_status = _heavy_human_rewrite_pass(
+                title,
+                content,
+                academic_level=str(config.get("academic_level") or "undergraduate"),
+                topic=project_topic,
+            )
+            if was_rewritten:
+                content = rewritten
+                logger.info("Heavy human rewrite applied to %s (%s)", title, rewrite_status)
+            else:
+                logger.info("Heavy human rewrite skipped/kept original for %s (%s)", title, rewrite_status)
+        except Exception as rewrite_err:
+            logger.warning("Heavy human rewrite error for %s (keeping draft): %s", title, str(rewrite_err)[:180])
         with conn.cursor() as cur:
             cur.execute("INSERT INTO paper_sections (project_id,order_no,section_key,section_title,content_text,word_count) VALUES (%s,%s,%s,%s,%s,%s)",(int(pid),next_index,key,title,content,len(content_plain_text(content).split())))
             cur.execute("SELECT section_title,content_text FROM paper_sections WHERE project_id=%s ORDER BY order_no", (int(pid),))
@@ -2513,6 +2531,102 @@ def _final_edit_structure_is_safe(original, revised):
     if equation_lines(original) != equation_lines(revised):
         return False
     return True
+
+
+
+def _heavy_human_rewrite_pass(section_title, source_content, academic_level="undergraduate", topic=""):
+    """
+    Heavy human-rewrite pass run immediately after the first draft of a section.
+    Goal: make the prose feel like a capable first-year student who used AI for
+    research/structure, then rewrote most of the wording themselves (~80%+ humanized).
+    Preserves meaning, facts, headings, numbers, equations and citations.
+    Skips rich HTML, references, TOC and very short sections.
+    """
+    source_content = str(source_content or "")
+    if source_content.startswith(RICH_HTML_MARKER) or source_content.startswith("[[MERGED_PAGES_HTML]]"):
+        return source_content, False, "rich_content_preserved"
+    title_lower = str(section_title or "").lower().strip()
+    if any(term in title_lower for term in (
+        "preliminary", "table of contents", "reference", "bibliography",
+        "works cited", "list of figures", "list of tables", "appendi"
+    )):
+        return source_content, False, "non_prose_section_preserved"
+    original = source_content.strip()
+    plain = content_plain_text(original)
+    if len(plain.split()) < 80:
+        return source_content, False, "section_too_short"
+
+    chunks = _split_final_edit_chunks(original, max_chars=3800)
+    if not chunks:
+        return source_content, False, "empty_section"
+
+    topic_note = f"LOCKED TOPIC: {topic}\n" if topic else ""
+    revised_chunks = []
+    for chunk_index, chunk in enumerate(chunks, 1):
+        rewrite_prompt = (
+            "HEAVY HUMAN REWRITE (mandatory). This is a full prose rewrite for natural undergraduate voice, "
+            "not a light copy-edit. Rewrite the passage so it sounds like a capable Nigerian first-year / early "
+            "undergraduate student who researched with AI help, then rewrote the wording themselves.\n\n"
+            "KEEP EXACTLY:\n"
+            "- All facts, numbers, formulas, variable names, citations, and technical meaning\n"
+            "- Existing headings and their order\n"
+            "- Paragraph intent and argument sequence\n"
+            "- Any figure/table labels already mentioned in the text\n\n"
+            "REWRITE AGGRESSIVELY FOR HUMAN VOICE:\n"
+            "1. Break formulaic scaffolding. Delete or replace rigid Problem / Aim / Objectives / Research questions / "
+            "Significance / Scope blocks unless those exact headings already appear in this section's TOC. "
+            "Open under the chapter title with ordinary academic prose.\n"
+            "2. Vary sentence openings, sentence length, and paragraph size. Mix short direct sentences with longer "
+            "explanatory ones. Avoid consecutive paragraphs of similar length or structure.\n"
+            "3. Prefer plain, mature student wording over polished textbook or AI-template phrasing.\n"
+            "4. Strip AI-writing signs: pivotal/crucial/testament/evolving landscape; trailing -ing fillers "
+            "(emphasizing, highlighting, underscoring, fostering); In summary / Overall / It is worth noting openers; "
+            "delve / tapestry / foster / multifaceted / in the contemporary landscape; repeated Furthermore/Moreover/"
+            "Additionally openers; definition→formula→example→limitations templates forced onto every subsection.\n"
+            "5. Use practical, topic-specific examples. When the topic is Nigerian (campus, farm, local materials, "
+            "Nsukka, etc.), keep or strengthen those concrete details; do not invent new personal experiences, "
+            "fieldwork, surveys, data, or quotations.\n"
+            "6. End sections with the last real point, not a polished wrap-up slogan.\n"
+            "7. Do not invent sources, findings, or first-person stories. Do not add deliberate mistakes.\n"
+            "8. Return ONLY the rewritten section text (or this chunk). No meta commentary, no HTML, no code fences.\n\n"
+            f"{topic_note}"
+            f"SECTION TITLE: {section_title}\n"
+            f"ACADEMIC LEVEL: {academic_level}\n"
+            f"TEXT PART {chunk_index} OF {len(chunks)} TO REWRITE:\n\n{chunk}"
+        )
+        try:
+            revised = str(generate_with_groq(rewrite_prompt, max_tokens=2800) or "").strip()
+        except Exception as e:
+            logger.warning("Heavy human rewrite failed for %s part %s: %s", section_title, chunk_index, str(e)[:160])
+            return source_content, False, "rewrite_error"
+        if not revised or len(content_plain_text(revised).split()) < max(40, len(content_plain_text(chunk).split()) // 3):
+            revised_chunks.append(chunk)
+            continue
+        if not _final_edit_structure_is_safe(chunk, revised):
+            retry_prompt = (
+                "Your previous rewrite changed protected structure. Rewrite once more for natural undergraduate voice, "
+                "but keep every heading, number, formula, citation and technical symbol exactly as in the original. "
+                "Return only the rewritten passage.\n\n"
+                f"ORIGINAL:\n{chunk}\n\n"
+                f"PREVIOUS REWRITE (wording reference only):\n{revised[:4500]}"
+            )
+            try:
+                revised2 = str(generate_with_groq(retry_prompt, max_tokens=2800) or "").strip()
+                if revised2 and _final_edit_structure_is_safe(chunk, revised2):
+                    revised = revised2
+                else:
+                    revised = chunk
+            except Exception:
+                revised = chunk
+        revised_chunks.append(revised)
+
+    revised_content = "\n\n".join(revised_chunks).strip()
+    if not revised_content or len(content_plain_text(revised_content).split()) < max(50, len(plain.split()) // 3):
+        return source_content, False, "rewrite_too_short"
+    if not _final_edit_structure_is_safe(original, revised_content):
+        return source_content, False, "rewrite_failed_validation"
+    changed = content_plain_text(revised_content) != plain
+    return revised_content, changed, "rewritten" if changed else "unchanged"
 
 
 def _groq_edit_existing_section(section_title, source_content, document_outline,
@@ -3507,6 +3621,8 @@ def generate_with_groq(prompt, context_text="", max_tokens=2800, system_override
         "Accuracy and depth matter, but the voice must be that of a competent undergraduate — not a textbook, encyclopedia, corporate report, or AI template. "
         "Write natural Nigerian undergraduate academic English: mature, direct, and readable. Prefer plain wording. "
         "Vary sentence openings, sentence length, and paragraph size. Mix short clarifying sentences with longer explanations. "
+        "TARGET VOICE: a capable first-year / early undergraduate who used AI for research and structure, then rewrote most of the prose themselves. "
+        "The text should feel student-written: uneven paragraph lengths, natural transitions, concrete local examples where relevant, and no polished AI cadence. "
         "Do NOT insert rigid research-proposal blocks (Problem statement, Aim, Objectives, Research questions, Significance, Scope and limitations) inside chapter bodies unless those exact headings appear in the saved TOC for that section. "
         "Start chapters with ordinary academic prose under the chapter title, then follow only the TOC subheadings. "
         "AVOID AI-WRITING SIGNS (mandatory — drawn from common LLM habits; do not use these patterns): "
@@ -5373,6 +5489,18 @@ def generate_paper():
 
         result_text = generate_with_groq(prompt, final_content)
         result_text = remove_duplicate_sections(result_text)
+        # Heavy human-rewrite pass so one-shot /generate papers also sound student-written.
+        try:
+            rewritten, was_rewritten, _status = _heavy_human_rewrite_pass(
+                "Term paper",
+                result_text,
+                academic_level="undergraduate",
+                topic=prompt[:200],
+            )
+            if was_rewritten:
+                result_text = rewritten
+        except Exception as rewrite_err:
+            logger.warning("Heavy rewrite on /generate skipped: %s", str(rewrite_err)[:160])
 
         word_count = len(result_text.split())
         page_count = max(1, word_count // 250)
