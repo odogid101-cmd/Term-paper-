@@ -2704,7 +2704,7 @@ def _strip_research_proposal_scaffold(content):
 def _force_human_cadence_notes():
     """Shared extra instructions injected into generation and rewrite prompts."""
     return (
-        "HUMAN CADENCE (mandatory for ~80%+ humanized undergraduate voice):\n"
+        "HUMAN CADENCE (mandatory — aim for ~80%+ humanized undergraduate voice):\n"
         "- Do NOT open chapters with Problem / Aim / Objectives / Research questions / Significance / Scope blocks "
         "unless those exact headings are listed in the saved TOC for this section.\n"
         "- Start with a short plain paragraph that states what the section covers in everyday academic English.\n"
@@ -2712,6 +2712,9 @@ def _force_human_cadence_notes():
         "- Vary sentence openings: do not start consecutive sentences with The / This / It / In.\n"
         "- Prefer concrete Nigerian site/campus/lab examples over generic textbook lists.\n"
         "- Close the section on the last real technical point — no Overall / In summary / Taken together wrap-up.\n"
+        "- Break definition→formula→example→limitation templates; sometimes start with the site example, then the equation.\n"
+        "- Allow mild hedging a student would use (often, in many campus labs, typically) without inventing data.\n"
+        "- Prefer active, concrete verbs over nominalisations (use / measure / check rather than utilisation / measurement of).\n"
     )
 
 
@@ -3506,6 +3509,56 @@ def send_email(to_email, subject, html_content):
         return r.status_code in (200, 201)
     except Exception:
         return False
+
+
+
+def search_wikipedia(query, max_results=5):
+    """Search Wikipedia for educational context (used by the Monkey Scout assistant)."""
+    import urllib.parse
+    q = str(query or "").strip()
+    if not q:
+        return "", []
+    sources = []
+    chunks = []
+    try:
+        headers = {
+            "User-Agent": "MonkeyScoutBot/1.0 (academic-assistant; contact: support@monkeyscout.cv)"
+        }
+        # OpenSearch for titles
+        search_url = (
+            "https://en.wikipedia.org/w/api.php?action=opensearch&limit="
+            + str(max(1, min(8, max_results)))
+            + "&namespace=0&format=json&search="
+            + urllib.parse.quote(q)
+        )
+        r = requests.get(search_url, headers=headers, timeout=12)
+        r.raise_for_status()
+        data = r.json()
+        titles = list(data[1]) if isinstance(data, list) and len(data) > 1 else []
+        links = list(data[3]) if isinstance(data, list) and len(data) > 3 else []
+        for i, title in enumerate(titles[:max_results]):
+            link = links[i] if i < len(links) else f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
+            # Extract lead summary
+            sum_url = (
+                "https://en.wikipedia.org/api/rest_v1/page/summary/"
+                + urllib.parse.quote(title.replace(" ", "_"), safe="")
+            )
+            try:
+                sr = requests.get(sum_url, headers=headers, timeout=10)
+                if sr.ok:
+                    js = sr.json()
+                    extract = str(js.get("extract") or "").strip()
+                    if extract:
+                        chunks.append(f"Wikipedia — {title}:\n{extract[:900]}")
+                        sources.append({"title": title, "url": link, "source": "wikipedia"})
+                        continue
+            except Exception:
+                pass
+            sources.append({"title": title, "url": link, "source": "wikipedia"})
+    except Exception as e:
+        logger.warning("Wikipedia search failed: %s", str(e)[:160])
+    context = "\n\n".join(chunks)
+    return context, sources
 
 
 def search_tavily(query, academic_level=None, max_results=6):
@@ -5826,18 +5879,101 @@ def chat():
     save = bool(data.get("save", False))
     system_prompt = data.get("system_prompt", None)
     temperature = float(data.get("temperature", 0.7))
-    max_tokens = int(data.get("max_tokens", 1024))
+    max_tokens = int(data.get("max_tokens", 1400))
+    paper_context = str(data.get("paper_context") or "").strip()
+    prompt_code = str(data.get("prompt_code") or "").strip()
+    toc_code = str(data.get("toc_code") or "").strip()
+    assistant_mode = bool(data.get("assistant_mode", True))
 
     if not prompt:
         return jsonify({"error": "Prompt required"}), 400
     if not _groq_clients:
-        return jsonify({"error": "GROQ_API_KEY missing — set GROQ_API_KEY (and optionally GROQ_API_KEY_2 / GROQ_API_KEY_3)"}), 503
+        return jsonify({"error": "GROQ_API_KEY missing — set GROQ_API_KEY through GROQ_API_KEY_5"}), 503
 
     try:
-        tavily_context, sources = search_tavily(prompt)
-        final_content = f"{tavily_context}\n\n{prompt}" if tavily_context else prompt
+        # Prefer Wikipedia for general knowledge / school-topic grounding (not Tavily).
+        wiki_context, sources = search_wikipedia(prompt, max_results=5)
 
-        system_msg = system_prompt if system_prompt else "You are a helpful, concise assistant. Answer user questions clearly and honestly. If you don't know, say you don't know."
+        # Optional: load project text from codes if client did not send paper_context
+        if not paper_context and (prompt_code or toc_code) and str(user_id).isdigit():
+            try:
+                conn = get_db()
+                with conn.cursor() as cur:
+                    if prompt_code:
+                        cur.execute(
+                            """
+                            SELECT ps.title, LEFT(ps.content, 1200)
+                            FROM paper_sections ps
+                            JOIN paper_projects pp ON pp.id = ps.project_id
+                            JOIN paper_prompts pr ON pr.id = pp.prompt_id
+                            WHERE pr.code = %s AND (pp.user_id = %s OR %s = 0)
+                            ORDER BY ps.order_no ASC
+                            LIMIT 12
+                            """,
+                            (prompt_code.upper(), int(user_id), int(user_id)),
+                        )
+                        rows = cur.fetchall() or []
+                        bits = [f"{r[0]}:\n{r[1]}" for r in rows if r and r[1]]
+                        if bits:
+                            paper_context = "\n\n".join(bits)[:9000]
+            except Exception as e:
+                logger.warning("chat paper_context load failed: %s", str(e)[:160])
+            finally:
+                try:
+                    release_db(conn)
+                except Exception:
+                    pass
+
+        wants_refs = bool(re.search(
+            r"\b(reference|references|bibliography|citation|cite|humaniz(?:e|ed)?\s+ref)",
+            prompt, re.I,
+        ))
+        school_q = bool(re.search(
+            r"\b(jamb|waec|neco|post\s*-?utme|unn|university of nigeria|nsukka|"
+            r"hostel|resumption|registration|admission|cut\s*-?off|school fees|"
+            r"academic calendar|matriculation)\b",
+            prompt, re.I,
+        ))
+
+        default_system = (
+            "You are Monkey Scout Copilot — a capable, friendly academic assistant for Nigerian students "
+            "(similar in helpfulness to Grok: direct, clear, a little witty when appropriate).\n"
+            "You help with: term-paper writing, humanized references, explaining Monkey Scout features, "
+            "and practical school questions (JAMB, UNN, hostels, registration, calendars).\n"
+            "Rules:\n"
+            "- Answer the user request first. Be concrete.\n"
+            "- When the user provides prompt/TOC codes or paper context, use that document's ABSTRACT and CHAPTER themes "
+            "to suggest improved references. Prefer real textbooks, standards (NERC, NIS, BS, IEEE), OpenStax, and "
+            "peer-reviewed sources that match the chapter topics. Give at least 5 references in a clean academic list "
+            "when asked for references. Do not invent fake DOIs or page numbers; if unsure of a detail, omit it.\n"
+            "- For school dates (JAMB 2027, UNN hostel, etc.), use Wikipedia context if present and clearly mark "
+            "uncertainty; recommend checking the official portal when schedules change.\n"
+            "- Explain Monkey Scout workflow briefly when asked (prompt code → TOC → Pull Next → merge → two Word files).\n"
+            "- Do not dump research-proposal templates (Aim/Objectives/RQ) unless the user asks for a proposal.\n"
+            "- Keep answers readable in chat; use short headings or numbered lists when helpful."
+        )
+        system_msg = system_prompt if system_prompt else default_system
+
+        user_parts = []
+        if wiki_context:
+            user_parts.append("WIKIPEDIA CONTEXT (grounding only; verify time-sensitive claims):\n" + wiki_context[:4500])
+        if paper_context:
+            user_parts.append("USER PAPER CONTEXT (abstract / chapters / TOC excerpts):\n" + paper_context[:9000])
+        if prompt_code or toc_code:
+            user_parts.append(f"CODES: prompt_code={prompt_code or '—'} toc_code={toc_code or '—'}")
+        if wants_refs:
+            user_parts.append(
+                "TASK NOTE: Produce 5 or more strong academic references matched to the paper themes above. "
+                "Format as a numbered list (Author, Year, Title, Publisher/Source). Prefer sources relevant to "
+                "Nigerian engineering/university context when the paper is local."
+            )
+        if school_q:
+            user_parts.append(
+                "TASK NOTE: This is a school/admin timing question. Be honest about uncertainty and point to "
+                "official sources (JAMB portal, UNN website) when exact 2027 dates are not confirmed."
+            )
+        user_parts.append("USER MESSAGE:\n" + prompt)
+        final_content = "\n\n".join(user_parts)
 
         response = _groq_chat_create(
             model=GROQ_MODEL,
@@ -5846,7 +5982,7 @@ def chat():
                 {"role": "user", "content": final_content},
             ],
             temperature=temperature,
-            max_tokens=max_tokens,
+            max_tokens=max_tokens if not wants_refs else max(max_tokens, 1800),
             top_p=0.9,
         )
 
