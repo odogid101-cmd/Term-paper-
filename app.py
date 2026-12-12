@@ -11,6 +11,9 @@ from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from html import escape as html_escape, unescape as html_unescape
 
+# Production deployment note: run behind Gunicorn; configure DB_POOL_MAX per
+# process so (workers x instances x DB_POOL_MAX) stays below the Render DB limit.
+
 from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
 
@@ -255,29 +258,46 @@ def _groq_chat_create(**kwargs):
             raise
     raise last_err
 
+# Render-friendly, thread-safe PostgreSQL pool.
+# Pool limits are PER application process. Keep maxconn conservative when using
+# multiple Gunicorn workers/instances; use PgBouncer for larger deployments.
+DB_POOL_MIN = max(1, int(os.environ.get("DB_POOL_MIN", "1")))
+DB_POOL_MAX = max(DB_POOL_MIN, int(os.environ.get("DB_POOL_MAX", "5")))
+DB_CONNECT_TIMEOUT = max(3, int(os.environ.get("DB_CONNECT_TIMEOUT", "10")))
 db_pool = None
 if DATABASE_URL:
     try:
-        db_pool = psycopg2.pool.SimpleConnectionPool(5, 20, DATABASE_URL)
+        db_pool = psycopg2.pool.ThreadedConnectionPool(
+            DB_POOL_MIN,
+            DB_POOL_MAX,
+            DATABASE_URL,
+            connect_timeout=DB_CONNECT_TIMEOUT,
+            application_name="monkey-scout-api",
+        )
+        logger.info("PostgreSQL threaded pool initialized (min=%s, max=%s per process)", DB_POOL_MIN, DB_POOL_MAX)
     except Exception as e:
-        logger.exception(f"DB pool error: {e}")
+        logger.exception("DB pool error: %s", e)
 
 
 def get_db():
     if not db_pool:
         raise RuntimeError("DB not initialized")
+    # ThreadedConnectionPool is safe for concurrent Flask request threads.
+    # Pool exhaustion is surfaced as a controlled service error by route handlers.
     conn = db_pool.getconn()
-    # Lightweight health check — discard dead connections from the pool
     try:
+        if conn.closed:
+            raise psycopg2.OperationalError("Pooled connection is closed")
         with conn.cursor() as cur:
             cur.execute("SELECT 1")
+        return conn
     except Exception:
         try:
             db_pool.putconn(conn, close=True)
         except Exception:
             pass
-        conn = db_pool.getconn()
-    return conn
+        # Do not silently create unbounded new connections under load.
+        raise
 
 
 def release_db(conn):
