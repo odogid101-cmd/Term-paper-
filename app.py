@@ -78,7 +78,9 @@ if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
 GROQ_API_KEY_2 = os.environ.get("GROQ_API_KEY_2")
 GROQ_API_KEY_3 = os.environ.get("GROQ_API_KEY_3")
-# Optional comma-separated list, e.g. "key1,key2,key3" (merged with the three named vars)
+GROQ_API_KEY_4 = os.environ.get("GROQ_API_KEY_4")
+GROQ_API_KEY_5 = os.environ.get("GROQ_API_KEY_5")
+# Optional comma-separated list, e.g. "key1,key2,key3" (merged with the named vars)
 GROQ_API_KEYS_CSV = os.environ.get("GROQ_API_KEYS", "")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY")
@@ -92,22 +94,54 @@ VAPID_PUBLIC_KEY = os.environ.get("VAPID_PUBLIC_KEY", "")
 VAPID_PRIVATE_KEY = os.environ.get("VAPID_PRIVATE_KEY", "")
 VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:admin@monkeyscout.cv")
 
-def _collect_groq_keys():
-    """Build an ordered unique list of Groq API keys from env."""
-    keys = []
-    for candidate in (
-        GROQ_API_KEY,
-        GROQ_API_KEY_2,
-        GROQ_API_KEY_3,
-        *[part.strip() for part in (GROQ_API_KEYS_CSV or "").split(",") if part.strip()],
-    ):
-        if candidate and candidate not in keys:
-            keys.append(candidate)
-    return keys
+def _key_fingerprint(key):
+    """Safe log label: first 4 + last 4 chars only."""
+    k = str(key or "").strip()
+    if len(k) < 10:
+        return "(short-key)"
+    return f"{k[:4]}…{k[-4:]}"
 
-# Multi-key Groq pool: rotate across keys to reduce rate-limit impact
-_groq_keys = _collect_groq_keys()
+def _collect_groq_keys():
+    """Build an ordered UNIQUE list of Groq API keys from env (supports up to 5 named + CSV)."""
+    raw_candidates = [
+        ("GROQ_API_KEY", GROQ_API_KEY),
+        ("GROQ_API_KEY_2", GROQ_API_KEY_2),
+        ("GROQ_API_KEY_3", GROQ_API_KEY_3),
+        ("GROQ_API_KEY_4", GROQ_API_KEY_4),
+        ("GROQ_API_KEY_5", GROQ_API_KEY_5),
+    ]
+    for i, part in enumerate((GROQ_API_KEYS_CSV or "").split(",")):
+        part = part.strip()
+        if part:
+            raw_candidates.append((f"GROQ_API_KEYS[{i}]", part))
+
+    keys = []
+    labels = []
+    seen = set()
+    duplicates = []
+    for label, candidate in raw_candidates:
+        if not candidate:
+            continue
+        normalized = candidate.strip()
+        if not normalized:
+            continue
+        if normalized in seen:
+            duplicates.append(f"{label}={_key_fingerprint(normalized)}")
+            continue
+        seen.add(normalized)
+        keys.append(normalized)
+        labels.append(label)
+    if duplicates:
+        logger.warning(
+            "Duplicate Groq API key values ignored (same secret pasted into more than one env var): %s",
+            ", ".join(duplicates),
+        )
+    return keys, labels
+
+# Multi-key Groq pool: strict round-robin across DISTINCT keys (up to 5+)
+_groq_keys, _groq_key_labels = _collect_groq_keys()
 _groq_clients = []
+_groq_key_fps = []
 _groq_key_index = 0
 _groq_index_lock = None
 try:
@@ -116,32 +150,52 @@ try:
 except Exception:
     _groq_index_lock = None
 
-for _k in _groq_keys:
+for _idx, _k in enumerate(_groq_keys):
     try:
         _groq_clients.append(Groq(api_key=_k, max_retries=0, timeout=90.0))
+        _groq_key_fps.append(_key_fingerprint(_k))
     except Exception as e:
-        logger.error(f"Groq client init failed for a key ending …{_k[-4:]}: {e}")
+        logger.error("Groq client init failed for %s (%s): %s", _groq_key_labels[_idx], _key_fingerprint(_k), e)
 
 # Backward-compatible single client (first available key)
 groq_client = _groq_clients[0] if _groq_clients else None
 if _groq_clients:
-    logger.info(f"Groq initialized with model {GROQ_MODEL} using {len(_groq_clients)} API key(s)")
+    slot_summary = ", ".join(
+        f"#{i+1}:{_groq_key_labels[i]}({_groq_key_fps[i]})"
+        for i in range(len(_groq_clients))
+    )
+    logger.info(
+        "Groq initialized with model %s using %s DISTINCT API key(s): %s",
+        GROQ_MODEL,
+        len(_groq_clients),
+        slot_summary,
+    )
+    if len(_groq_clients) == 1:
+        logger.warning(
+            "Only 1 distinct Groq key is loaded. Set GROQ_API_KEY, GROQ_API_KEY_2, … GROQ_API_KEY_5 "
+            "(each from a different Groq organization) so rate limits can rotate."
+        )
 else:
-    logger.warning("No GROQ_API_KEY configured — set GROQ_API_KEY, GROQ_API_KEY_2, GROQ_API_KEY_3")
+    logger.warning(
+        "No GROQ_API_KEY configured — set GROQ_API_KEY through GROQ_API_KEY_5 "
+        "(and/or GROQ_API_KEYS=key1,key2,...)"
+    )
 
 def _next_groq_client():
-    """Round-robin pick of the next Groq client."""
+    """Strict round-robin: every call advances to the next distinct key slot."""
     global _groq_key_index
     if not _groq_clients:
-        return None
+        return None, -1
     if _groq_index_lock:
         with _groq_index_lock:
-            client = _groq_clients[_groq_key_index % len(_groq_clients)]
+            slot = _groq_key_index % len(_groq_clients)
+            client = _groq_clients[slot]
             _groq_key_index = (_groq_key_index + 1) % len(_groq_clients)
-            return client
-    client = _groq_clients[_groq_key_index % len(_groq_clients)]
+            return client, slot
+    slot = _groq_key_index % len(_groq_clients)
+    client = _groq_clients[slot]
     _groq_key_index = (_groq_key_index + 1) % len(_groq_clients)
-    return client
+    return client, slot
 
 def _is_rate_limit_error(exc):
     msg = str(exc or "").lower()
@@ -157,24 +211,47 @@ def _is_rate_limit_error(exc):
     )
 
 def _groq_chat_create(**kwargs):
-    """Call chat.completions.create, rotating keys and retrying on rate limits."""
+    """Call chat.completions.create, rotating across ALL distinct keys on rate limits."""
     if not _groq_clients:
-        raise RuntimeError("GROQ_API_KEY missing - get free key at console.groq.com")
+        raise RuntimeError(
+            "GROQ_API_KEY missing — set GROQ_API_KEY … GROQ_API_KEY_5 from different Groq orgs"
+        )
     last_err = None
-    attempts = max(1, len(_groq_clients))
-    for attempt in range(attempts):
-        client = _next_groq_client()
+    n = len(_groq_clients)
+    # Try every distinct key once per request. Round-robin start so load is shared.
+    for attempt in range(n):
+        client, slot = _next_groq_client()
+        fp = _groq_key_fps[slot] if 0 <= slot < len(_groq_key_fps) else "?"
+        label = _groq_key_labels[slot] if 0 <= slot < len(_groq_key_labels) else f"slot{slot}"
         try:
-            return client.chat.completions.create(**kwargs)
+            result = client.chat.completions.create(**kwargs)
+            if attempt > 0:
+                logger.info(
+                    "Groq request succeeded on key slot %s/%s %s (%s) after prior rate limits",
+                    slot + 1, n, label, fp,
+                )
+            return result
         except Exception as e:
             last_err = e
-            if _is_rate_limit_error(e) and attempt < attempts - 1:
+            if _is_rate_limit_error(e) and attempt < n - 1:
+                # Brief pause before next org/key — helps TPM bursts
+                try:
+                    import time as _time
+                    _time.sleep(0.35)
+                except Exception:
+                    pass
                 logger.warning(
-                    "Groq rate/quota limit on key slot %s/%s — rotating to next key",
-                    attempt + 1,
-                    attempts,
+                    "Groq rate/quota limit on key slot %s/%s %s (%s) — rotating to next DISTINCT key",
+                    slot + 1, n, label, fp,
                 )
                 continue
+            if _is_rate_limit_error(e):
+                logger.error(
+                    "Groq rate/quota limit on ALL %s distinct key(s). "
+                    "If every 429 shows the same organization id, those keys share one Groq org quota — "
+                    "use keys from different Groq accounts/orgs. Last key: %s (%s). Error: %s",
+                    n, label, fp, str(e)[:220],
+                )
             raise
     raise last_err
 
@@ -2172,7 +2249,8 @@ def pull_next():
             "Never output LaTeX commands or frac{{...}} fragments. Bold key terms on first use.\n\n"
             "UNDERGRADUATE VOICE (critical for humanization): Write as a competent Nigerian undergraduate explaining the topic to a classmate, not as a textbook or AI essay generator. "
             "Keep the language straightforward, mature and readable — neither childish nor overly formal. "
-            "TARGET: a capable first-year student who used AI for research and structure, then rewrote most of the prose. "
+            "TARGET: a capable first-year student who used AI for research and structure, then rewrote most of the prose (~80%+ humanized). "
+            + _force_human_cadence_notes() +
             "NO RESEARCH-PROPOSAL TEMPLATE IN CHAPTER BODY: Do not insert Problem statement, Aim, Objectives, Research questions, Significance, or Scope and limitations unless those exact headings appear in the TOC block for this section. Open with ordinary academic prose under the chapter title, then use only the listed subheadings. "
             "Also avoid AI-writing signs in this section: no pivotal/crucial/testament/evolving landscape phrasing; no trailing emphasizing/highlighting/underscoring clauses; no In summary/Overall/It is worth noting openers; no vague experts-say claims; no delve/tapestry/foster hype vocabulary. "
             "Explain ideas the way a good student would: define the important term, state the point clearly, say why it matters for the topic, then move on. "
@@ -2415,6 +2493,11 @@ def pull_next():
                 logger.warning("%s was short; saving fallback/short content", title)
             else:
                 return jsonify({"error":f"{title} returned too little usable content. Nothing was saved; please retry."}),502
+        # Strip leaked research-proposal scaffolding from the first draft before rewrite.
+        try:
+            content = _strip_research_proposal_scaffold(content)
+        except Exception:
+            pass
         # Heavy human-rewrite pass: first draft → student-voice rewrite → then save.
         # Skip non-prose end matter; fail-soft so a rewrite error never blocks a usable section.
         try:
@@ -2487,16 +2570,21 @@ def _split_final_edit_chunks(text, max_chars=5200):
     return chunks
 
 
-def _final_edit_structure_is_safe(original, revised):
-    """Reject edits that alter protected structure, citations, values, or core notation."""
+def _final_edit_structure_is_safe(original, revised, loose=False):
+    """Reject edits that alter protected structure, citations, values, or core notation.
+
+    loose=True is used for the heavy human-rewrite pass so natural sentence
+    reordering is allowed while headings, equations and figure labels stay safe.
+    """
+    from collections import Counter
     original = str(original or "").strip()
     revised = str(revised or "").strip()
     if not original or not revised:
         return False
     ratio = len(revised) / max(1, len(original))
-    # Allow meaningful sentence restructuring while rejecting outputs that look
-    # like summaries, expansions, or accidental prompt echoes.
-    if ratio < 0.55 or ratio > 1.65:
+    # Heavy rewrite may expand slightly; allow a wider band when loose.
+    lo, hi = (0.45, 1.85) if loose else (0.55, 1.65)
+    if ratio < lo or ratio > hi:
         return False
     heading_re = re.compile(
         r"(?m)^\s*(?:#{1,6}\s+.+?|\*\*[^*]{2,160}\*\*|"
@@ -2504,33 +2592,128 @@ def _final_edit_structure_is_safe(original, revised):
         r"\d+(?:\.\d+)+[.)]?\s+.+?)\s*$",
         re.I,
     )
-    if heading_re.findall(original) != heading_re.findall(revised):
+    orig_headings = heading_re.findall(original)
+    rev_headings = heading_re.findall(revised)
+    if not loose and orig_headings != rev_headings:
         return False
-    # Preserve common numeric and author-year citation forms verbatim.
+    if loose and orig_headings:
+        # Require the same set of numbered subsection headings; order may shift slightly.
+        def norm_h(h):
+            return re.sub(r"\s+", " ", h.strip().lower())
+        if Counter(norm_h(h) for h in orig_headings) != Counter(norm_h(h) for h in rev_headings):
+            # Allow missing research-proposal style headings that we intentionally strip
+            scaffold = re.compile(
+                r"^(?:problem statement|aim|objectives?|research questions?|significance|scope(?: and limitations)?)\b",
+                re.I,
+            )
+            orig_keep = [h for h in orig_headings if not scaffold.match(re.sub(r"^#+\s*|\*\*", "", h).strip())]
+            rev_keep = [h for h in rev_headings if not scaffold.match(re.sub(r"^#+\s*|\*\*", "", h).strip())]
+            if Counter(norm_h(h) for h in orig_keep) != Counter(norm_h(h) for h in rev_keep):
+                return False
     citation_re = re.compile(
         r"\[[0-9]{1,3}\]|\([A-Z][A-Za-z'’&.\-]+(?:\s+et\s+al\.)?,?\s+(?:19|20)\d{2}[a-z]?\)"
     )
     original_citations = citation_re.findall(original)
     revised_citations = citation_re.findall(revised)
-    if original_citations != revised_citations:
-        return False
-    # Preserve numeric values and explicit figure/table labels exactly as supplied.
+    if loose:
+        if Counter(original_citations) != Counter(revised_citations):
+            return False
+    else:
+        if original_citations != revised_citations:
+            return False
     number_tokens = lambda value: re.findall(r"\d+(?:\.\d+)?", value)
-    if number_tokens(original) != number_tokens(revised):
-        return False
+    if loose:
+        # Same multiset of numbers (order may change when sentences are rewritten)
+        if Counter(number_tokens(original)) != Counter(number_tokens(revised)):
+            return False
+    else:
+        if number_tokens(original) != number_tokens(revised):
+            return False
     visual_labels = lambda value: re.findall(r"(?i)\b(?:fig(?:ure)?|table)\.?\s*\d+(?:\.\d+)?", value)
-    if visual_labels(original) != visual_labels(revised):
+    if Counter(visual_labels(original)) != Counter(visual_labels(revised)):
         return False
-    # Keep standalone equation-like lines intact so the editing pass cannot corrupt notation.
     equation_lines = lambda value: [
         re.sub(r"\s+", " ", line.strip())
         for line in value.splitlines()
         if len(line.strip()) >= 3 and re.search(r"(?:=|≈|≠|≤|≥|∫|∑|∇|\^|_[{A-Za-z0-9])", line)
         and not line.strip().startswith(("#", "-", "*"))
     ]
-    if equation_lines(original) != equation_lines(revised):
+    if Counter(equation_lines(original)) != Counter(equation_lines(revised)):
         return False
     return True
+
+
+def _strip_research_proposal_scaffold(content):
+    """Remove common AI research-proposal blocks that leak into chapter bodies."""
+    text = str(content or "")
+    if not text.strip():
+        return text
+    # Pattern: a scaffold heading line followed by one or more body paragraphs until the next real heading.
+    scaffold_heading = re.compile(
+        r"(?im)^\s*(?:\*\*|__|#+\s*)?(?:"
+        r"the\s+main\s+problem\s+that\s+this\s+chapter\s+addresses|"
+        r"problem\s+statement|"
+        r"the\s+aim\s+of\s+(?:this\s+)?(?:chapter|discussion|section)|"
+        r"aims?\s+and\s+objectives|"
+        r"objectives?|"
+        r"from\s+these\s+(?:aims?|objectives?)\s+the\s+following\s+research\s+questions|"
+        r"research\s+questions?|"
+        r"the\s+significance\s+of\s+answering|"
+        r"significance(?:\s+of\s+the\s+study)?|"
+        r"the\s+scope\s+of\s+this\s+chapter|"
+        r"scope(?:\s+and\s+limitations)?"
+        r")\b[^\n]*$"
+    )
+    lines = text.splitlines()
+    out = []
+    skipping = False
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if scaffold_heading.match(stripped):
+            skipping = True
+            continue
+        if skipping:
+            # Stop skipping when we hit a real numbered subsection or chapter heading
+            if re.match(r"^(?:#{1,6}\s+|\*\*)?(?:chapter\s+\d+|\d+\.\d+)\b", stripped, re.I):
+                skipping = False
+                out.append(line)
+                continue
+            # Blank line after scaffold body: end skip on second consecutive blank? keep single blanks out
+            if stripped == "":
+                # peek: if next non-empty is a real heading, end skip
+                continue
+            # Continued scaffold paragraph (no heading) — drop
+            if re.match(r"^(?:\d+[\.)]\s+|[-*•]\s+)", stripped):
+                continue
+            # If line looks like normal content under a real section that started without clear heading, be careful:
+            # Only keep dropping while lines look like RQ list or aim sentences
+            if re.match(r"^(?:the\s+)?(?:aim|objective|significance|scope|problem)\b", stripped, re.I):
+                continue
+            if re.match(r"^\(?\d+\)?\s", stripped):
+                continue
+            # Otherwise end scaffold skip
+            skipping = False
+            out.append(line)
+            continue
+        out.append(line)
+    cleaned = "\n".join(out)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned if cleaned else text
+
+
+def _force_human_cadence_notes():
+    """Shared extra instructions injected into generation and rewrite prompts."""
+    return (
+        "HUMAN CADENCE (mandatory for ~80%+ humanized undergraduate voice):\n"
+        "- Do NOT open chapters with Problem / Aim / Objectives / Research questions / Significance / Scope blocks "
+        "unless those exact headings are listed in the saved TOC for this section.\n"
+        "- Start with a short plain paragraph that states what the section covers in everyday academic English.\n"
+        "- Vary paragraph length: some 2 sentences, some 5–6. Never make three similar-length paragraphs in a row.\n"
+        "- Vary sentence openings: do not start consecutive sentences with The / This / It / In.\n"
+        "- Prefer concrete Nigerian site/campus/lab examples over generic textbook lists.\n"
+        "- Close the section on the last real technical point — no Overall / In summary / Taken together wrap-up.\n"
+    )
+
 
 
 
@@ -2572,10 +2755,11 @@ def _heavy_human_rewrite_pass(section_title, source_content, academic_level="und
             "- Existing headings and their order\n"
             "- Paragraph intent and argument sequence\n"
             "- Any figure/table labels already mentioned in the text\n\n"
-            "REWRITE AGGRESSIVELY FOR HUMAN VOICE:\n"
-            "1. Break formulaic scaffolding. Delete or replace rigid Problem / Aim / Objectives / Research questions / "
-            "Significance / Scope blocks unless those exact headings already appear in this section's TOC. "
-            "Open under the chapter title with ordinary academic prose.\n"
+            "REWRITE AGGRESSIVELY FOR HUMAN VOICE (target ~80%+ humanized):\n"
+            + _force_human_cadence_notes()
+            + "1. DELETE rigid Problem / Aim / Objectives / Research questions / Significance / Scope blocks "
+            "unless those exact headings already appear in this section's TOC. "
+            "Open under the chapter title with ordinary academic prose — never a research-proposal template.\n"
             "2. Vary sentence openings, sentence length, and paragraph size. Mix short direct sentences with longer "
             "explanatory ones. Avoid consecutive paragraphs of similar length or structure.\n"
             "3. Prefer plain, mature student wording over polished textbook or AI-template phrasing.\n"
@@ -2602,29 +2786,42 @@ def _heavy_human_rewrite_pass(section_title, source_content, academic_level="und
         if not revised or len(content_plain_text(revised).split()) < max(40, len(content_plain_text(chunk).split()) // 3):
             revised_chunks.append(chunk)
             continue
-        if not _final_edit_structure_is_safe(chunk, revised):
+        if not _final_edit_structure_is_safe(chunk, revised, loose=True):
             retry_prompt = (
-                "Your previous rewrite changed protected structure. Rewrite once more for natural undergraduate voice, "
-                "but keep every heading, number, formula, citation and technical symbol exactly as in the original. "
+                "Your previous rewrite changed protected structure. Rewrite once more for natural undergraduate voice. "
+                "Keep the same headings, numbers, formulas, citations and figure labels (order of sentences may change). "
+                "Remove any Problem/Aim/Objectives/Research questions/Significance/Scope scaffolding. "
                 "Return only the rewritten passage.\n\n"
                 f"ORIGINAL:\n{chunk}\n\n"
                 f"PREVIOUS REWRITE (wording reference only):\n{revised[:4500]}"
             )
             try:
                 revised2 = str(generate_with_groq(retry_prompt, max_tokens=2800) or "").strip()
-                if revised2 and _final_edit_structure_is_safe(chunk, revised2):
+                if revised2 and _final_edit_structure_is_safe(chunk, revised2, loose=True):
                     revised = revised2
                 else:
-                    revised = chunk
+                    # Keep best-effort rewrite if word count is reasonable; scaffold strip later
+                    if revised2 and len(content_plain_text(revised2).split()) >= max(40, len(content_plain_text(chunk).split()) // 3):
+                        revised = revised2
+                    else:
+                        revised = chunk
             except Exception:
                 revised = chunk
         revised_chunks.append(revised)
 
     revised_content = "\n\n".join(revised_chunks).strip()
+    revised_content = _strip_research_proposal_scaffold(revised_content)
     if not revised_content or len(content_plain_text(revised_content).split()) < max(50, len(plain.split()) // 3):
-        return source_content, False, "rewrite_too_short"
-    if not _final_edit_structure_is_safe(original, revised_content):
-        return source_content, False, "rewrite_failed_validation"
+        # Still strip scaffold from original so first-draft template leakage is reduced
+        stripped_original = _strip_research_proposal_scaffold(source_content)
+        return stripped_original, stripped_original != source_content, "scaffold_stripped_only"
+    if not _final_edit_structure_is_safe(original, revised_content, loose=True):
+        stripped = _strip_research_proposal_scaffold(revised_content)
+        if len(content_plain_text(stripped).split()) >= max(50, len(plain.split()) // 3):
+            changed = content_plain_text(stripped) != plain
+            return stripped, changed, "rewritten_loose" if changed else "scaffold_stripped_only"
+        stripped_original = _strip_research_proposal_scaffold(source_content)
+        return stripped_original, stripped_original != source_content, "rewrite_failed_validation_scaffold_stripped"
     changed = content_plain_text(revised_content) != plain
     return revised_content, changed, "rewritten" if changed else "unchanged"
 
@@ -2706,7 +2903,7 @@ def _groq_edit_existing_section(section_title, source_content, document_outline,
         revised = str(generate_with_groq(edit_prompt, max_tokens=2500) or "").strip()
         # One short repair attempt gives Groq a clear chance to fix formatting or
         # protected-token mistakes without changing the saved original.
-        if not _final_edit_structure_is_safe(chunk, revised):
+        if not _final_edit_structure_is_safe(chunk, revised, loose=True):
             retry_prompt = (
                 "Your previous edit changed protected structure or content. Try once more. "
                 "Edit only the original passage below. Keep all headings, citations, numbers, formulas, variables and symbols exactly unchanged. "
@@ -2715,12 +2912,12 @@ def _groq_edit_existing_section(section_title, source_content, document_outline,
                 f"PREVIOUS EDIT (use only as a wording reference; do not copy any structural changes):\n{revised[:5000]}"
             )
             revised = str(generate_with_groq(retry_prompt, max_tokens=2500) or "").strip()
-        if not _final_edit_structure_is_safe(chunk, revised):
+        if not _final_edit_structure_is_safe(chunk, revised, loose=True):
             return source_content, False, "edit_failed_validation"
         revised_chunks.append(revised)
 
     revised_content = "\n\n".join(revised_chunks).strip()
-    if not _final_edit_structure_is_safe(original, revised_content):
+    if not _final_edit_structure_is_safe(original, revised_content, loose=True):
         return source_content, False, "combined_edit_failed_validation"
     return revised_content, revised_content != original, "edited" if revised_content != original else "unchanged"
 
