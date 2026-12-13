@@ -2581,8 +2581,8 @@ def pull_next():
         if status_code == 429 or "rate_limit_exceeded" in error_text or "too many requests" in error_text:
             logger.warning("Groq rate limit reached while generating a section.")
             return jsonify({
-                "error": "Tempaper is temporarily at its AI usage limit.",
-                "details": "Your saved chapters are safe. Wait about 60 seconds, then try again. Avoid pressing Generate repeatedly."
+                "error": "There are many people using the server right now. Kindly wait for a few moments and try again.",
+                "details": "Your saved chapters are safe. Please wait briefly before retrying; repeated requests will not make the service available sooner."
             }), 429
         if status_code == 413 or "tokens per minute" in error_text:
             logger.warning("Groq token-per-minute budget exceeded while generating a section.")
@@ -5926,7 +5926,7 @@ def generate_paper():
         logger.exception(f"Generate fail: {e}")
         msg = str(e)
         if "429" in msg:
-            return jsonify({"error": "Groq rate limit, wait 10s"}), 429
+            return jsonify({"error": "There are many people using the server right now. Kindly wait for a few moments and try again."}), 429
         return jsonify({"error": "Generation failed", "details": msg[:300]}), 500
 
 
@@ -6079,9 +6079,14 @@ def chat():
             "Rules:\n"
             "- Answer the user request first. Be concrete.\n"
             "- When the user provides prompt/TOC codes or paper context, use that document's ABSTRACT and CHAPTER themes "
-            "to suggest improved references. Prefer real textbooks, standards (NERC, NIS, BS, IEEE), OpenStax, and "
-            "peer-reviewed sources that match the chapter topics. Give at least 5 references in a clean academic list "
-            "when asked for references. Do not invent fake DOIs or page numbers; if unsure of a detail, omit it.\n"
+            "to suggest improved references. Prioritise credible Nigerian universities, Nigerian institutional publications "
+            "and standards where they genuinely fit; otherwise use reputable textbooks, recognised standards, OpenStax and "
+            "peer-reviewed sources. Never invent authors, titles, dates, publishers, DOIs, URLs or page numbers.\n"
+            "- SPECIAL REFERENCE-REQUEST FORMAT: If the user asks you to find, provide, list or recommend references, "
+            "return ONLY a clean numbered bibliography that can be pasted directly into an academic paper. Do not add "
+            "an introduction, explanations, annotations, 'why it fits' notes, conclusions or follow-up questions. Use a "
+            "consistent academic reference style and include only identifiable sources; omit uncertain bibliographic details. "
+            "Use Nigerian sources when relevant to the topic, but do not force a Nigerian source where none is suitable.\n"
             "- For school dates (JAMB 2027, UNN hostel, etc.), use Wikipedia context if present and clearly mark "
             "uncertainty; recommend checking the official portal when schedules change.\n"
             "- Explain Monkey Scout workflow briefly when asked (prompt code → TOC → Pull Next → merge → two Word files).\n"
@@ -6099,9 +6104,9 @@ def chat():
             user_parts.append(f"CODES: prompt_code={prompt_code or '—'} toc_code={toc_code or '—'}")
         if wants_refs:
             user_parts.append(
-                "TASK NOTE: Produce 5 or more strong academic references matched to the paper themes above. "
-                "Format as a numbered list (Author, Year, Title, Publisher/Source). Prefer sources relevant to "
-                "Nigerian engineering/university context when the paper is local."
+                "TASK NOTE: Return ONLY a numbered list of complete, identifiable academic references suitable for direct pasting into the paper. "
+                "No explanations, annotations, introductory or closing text. Prioritise credible Nigerian academic/institutional sources when relevant, "
+                "then use suitable recognised international sources. Do not fabricate missing publication details."
             )
         if school_q:
             user_parts.append(
@@ -6160,7 +6165,7 @@ def chat():
         logger.exception(f"Chat fail: {e}")
         msg = str(e)
         if "429" in msg:
-            return jsonify({"error": "Groq rate limit, wait"}), 429
+            return jsonify({"error": "There are many people using the server right now. Kindly wait for a few moments and try again."}), 429
         return jsonify({"error": "Chat generation failed", "details": msg[:300]}), 500
 
 
