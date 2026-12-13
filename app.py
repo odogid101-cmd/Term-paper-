@@ -1,5 +1,4 @@
 import os
-import hashlib
 import json
 import re
 import random
@@ -3563,16 +3562,16 @@ def _email_brand_header():
     return '<div style="font-size:23px;font-weight:800;text-align:center;margin:0 auto 24px;color:#ffffff;">MONKEY SCOUT</div>'
 
 
-def _email_action_template(title, intro, token, action, button_text):
-    page = "verify.html" if action == "verify" else "forgot-password.html"
-    target = f"{MONKEY_SCOUT_FRONTEND_URL}/{page}?token={token}"
+def _email_otp_template(title, intro, code, purpose):
+    expiry_text = "10 minutes"
     return f'''<!doctype html><html><body style="margin:0;padding:28px 12px;background:#f2f4f3;font-family:Arial,Helvetica,sans-serif;color:#171a18;">
 <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;margin:0 auto;background:#101211;border-radius:18px;overflow:hidden;"><tr><td style="padding:38px 34px 34px;text-align:center;">
 {_email_brand_header()}<div style="font-size:27px;line-height:1.25;font-weight:750;color:#ffffff;margin:0 0 14px;">{html_escape(title)}</div>
-<p style="font-size:16px;line-height:1.7;color:#d2d7d4;margin:0 auto 26px;max-width:440px;">{html_escape(intro)}</p>
-<a href="{html_escape(target, quote=True)}" style="display:inline-block;background:#16a34a;color:#ffffff;text-decoration:none;font-size:16px;font-weight:700;padding:15px 28px;border-radius:9px;">{html_escape(button_text)}</a>
-<p style="font-size:13px;line-height:1.65;color:#aeb7b1;margin:28px auto 0;max-width:440px;">This link expires in <strong style="color:#ffffff;">10 minutes</strong> and can only be used once. If you did not request this, you can safely ignore this email.</p>
-<div style="border-top:1px solid #303632;margin:30px 0 0;padding-top:20px;font-size:12px;line-height:1.6;color:#89928c;">For your security, do not share this link with anyone.<br>© Monkey Scout</div>
+<p style="font-size:16px;line-height:1.7;color:#d2d7d4;margin:0 auto 22px;max-width:440px;">{html_escape(intro)}</p>
+<div style="font-size:12px;letter-spacing:2px;text-transform:uppercase;color:#aeb7b1;margin:0 0 9px;">Your {html_escape(purpose)} code</div>
+<div style="display:inline-block;background:#202723;border:1px solid #3a4740;border-radius:12px;padding:16px 25px;font-size:30px;letter-spacing:7px;font-weight:800;color:#ffffff;">{html_escape(code)}</div>
+<p style="font-size:13px;line-height:1.65;color:#aeb7b1;margin:24px auto 0;max-width:440px;">This code expires in <strong style="color:#ffffff;">{expiry_text}</strong>. If you did not request this, you can safely ignore this email.</p>
+<div style="border-top:1px solid #303632;margin:30px 0 0;padding-top:20px;font-size:12px;line-height:1.6;color:#89928c;">For your security, never share this code with anyone.<br>© Monkey Scout</div>
 </td></tr></table></body></html>'''
 
 
@@ -4853,13 +4852,14 @@ def register():
             cur.execute("INSERT INTO users (username,email,password_hash,is_verified) VALUES (%s,%s,%s,FALSE) RETURNING id",
                         (username, email, generate_password_hash(password)))
             uid = cur.fetchone()[0]
-            token = _new_action_token(cur, uid, "verify")
+            code = generate_otp("V")
+            cur.execute("UPDATE users SET otp_code=%s,otp_expires_at=%s WHERE id=%s", (code, datetime.utcnow() + timedelta(minutes=10), uid))
             _record_email_send(cur, uid, "verify")
             conn.commit()
-        if not send_email(email, "Verify your Monkey Scout account", _email_action_template(
-            "Verify your email", "Thanks for joining Monkey Scout. Confirm your email address to activate your account.", token, "verify", "Verify account")):
-            return jsonify({"error": "Your account was created, but the verification email could not be sent. Please request a new verification email."}), 502
-        return jsonify({"message": "Account created. Check your email for the verification button.", "user_id": uid}), 201
+        if not send_email(email, "Verify your Monkey Scout account", _email_otp_template(
+            "Verify your email", "Thanks for joining Monkey Scout. Enter this code on the verification page to activate your account.", code, "verification")):
+            return jsonify({"error": "Your account was created, but the verification email could not be sent. Please request a new verification code."}), 502
+        return jsonify({"message": "Account created. Check your email for the verification code.", "user_id": uid}), 201
     except psycopg2.IntegrityError:
         if conn: conn.rollback()
         return jsonify({"error": "Username or Email exists"}), 400
@@ -5100,8 +5100,8 @@ def verify_email():
         with conn.cursor() as cur:
             cur.execute("SELECT id,otp_code,otp_expires_at FROM users WHERE LOWER(email)=%s", (email,))
             row = cur.fetchone()
-            if not row or not code or row[1] != code:
-                return jsonify({"error": "Invalid code"}), 400
+            if not row or not code or row[1] != code or not str(row[1] or "").startswith("V"):
+                return jsonify({"error": "Invalid verification code"}), 400
             if row[2] and datetime.utcnow() > row[2]:
                 return jsonify({"error": "Code expired"}), 400
             cur.execute("UPDATE users SET is_verified=TRUE,otp_code=NULL,otp_expires_at=NULL WHERE id=%s", (row[0],))
@@ -5157,24 +5157,25 @@ def resend():
             cur.execute("SELECT id,is_verified FROM users WHERE LOWER(email)=%s FOR UPDATE", (email,))
             row = cur.fetchone()
             if not row:
-                return jsonify({"message": "If the account exists, a verification email will be sent."}), 200
+                return jsonify({"message": "If the account exists, a verification code will be sent."}), 200
             uid, verified = row
             if verified:
                 return jsonify({"message": "This account is already verified."}), 200
             allowed, wait = _email_rate_limit(cur, uid, "verify")
             if not allowed:
                 return jsonify({"error": "You have requested 10 emails. Please wait 30 minutes before trying again.", "retry_after": wait}), 429
-            token = _new_action_token(cur, uid, "verify")
+            code = generate_otp("V")
+            cur.execute("UPDATE users SET otp_code=%s,otp_expires_at=%s WHERE id=%s", (code, datetime.utcnow() + timedelta(minutes=10), uid))
             _record_email_send(cur, uid, "verify")
             conn.commit()
-        if not send_email(email, "Verify your Monkey Scout account", _email_action_template(
-            "Verify your email", "Confirm your email address to finish setting up your Monkey Scout account.", token, "verify", "Verify account")):
+        if not send_email(email, "Verify your Monkey Scout account", _email_otp_template(
+            "Verify your email", "Enter this code on the Monkey Scout verification page to activate your account.", code, "verification")):
             return jsonify({"error": "Email could not be sent. Please try again later."}), 502
-        return jsonify({"message": "Verification email sent."}), 200
+        return jsonify({"message": "Verification code sent."}), 200
     except Exception:
         _safe_rollback(conn)
         logger.exception("resend verification failed")
-        return jsonify({"error": "Could not resend verification email"}), 500
+        return jsonify({"error": "Could not resend verification code"}), 500
     finally:
         if conn: release_db(conn)
 
@@ -5191,18 +5192,19 @@ def req_reset():
             row = cur.fetchone()
             if not row:
                 conn.commit()
-                return jsonify({"message": "If the account exists, a password-reset email will be sent."}), 200
+                return jsonify({"message": "If the account exists, a password-reset code will be sent."}), 200
             uid = row[0]
             allowed, wait = _email_rate_limit(cur, uid, "reset")
             if not allowed:
                 return jsonify({"error": "You have requested 10 emails. Please wait 30 minutes before trying again.", "retry_after": wait}), 429
-            token = _new_action_token(cur, uid, "reset")
+            code = generate_otp("R")
+            cur.execute("UPDATE users SET otp_code=%s,otp_expires_at=%s WHERE id=%s", (code, datetime.utcnow() + timedelta(minutes=10), uid))
             _record_email_send(cur, uid, "reset")
             conn.commit()
-        if not send_email(email, "Reset your Monkey Scout password", _email_action_template(
-            "Reset your password", "We received a request to change the password for your Monkey Scout account.", token, "reset", "Change password")):
+        if not send_email(email, "Reset your Monkey Scout password", _email_otp_template(
+            "Reset your password", "We received a request to change your Monkey Scout password. Enter this code on the password-reset page, then choose a new password.", code, "password reset")):
             return jsonify({"error": "Email could not be sent. Please try again later."}), 502
-        return jsonify({"message": "If the account exists, a password-reset email will be sent."}), 200
+        return jsonify({"message": "If the account exists, a password-reset code will be sent."}), 200
     except Exception:
         _safe_rollback(conn)
         logger.exception("request reset failed")
@@ -5214,25 +5216,25 @@ def req_reset():
 @app.route("/reset-password", methods=["POST"])
 def reset_pwd():
     data = request.get_json(silent=True) or {}
-    reset_token = str(data.get("reset_token", "")).strip()
+    email = str(data.get("email", "")).strip().lower()
+    code = str(data.get("code", "")).strip()
     new_password = data.get("new_password", "")
-    if not reset_token:
-        return jsonify({"error": "Open the password-reset link from your email first."}), 400
-    if not isinstance(new_password, str) or len(new_password) < 8:
+    if not email or not code or not isinstance(new_password, str):
+        return jsonify({"error": "Email, code, and new password are required."}), 400
+    if len(new_password) < 8:
         return jsonify({"error": "Password must be at least 8 characters"}), 400
-    digest = hashlib.sha256(reset_token.encode("utf-8")).hexdigest()
     conn = None
     try:
         conn = get_db()
         with conn.cursor() as cur:
-            cur.execute("SELECT id,user_id,expires_at,consumed_at FROM email_action_tokens WHERE token_hash=%s AND action='reset_session' FOR UPDATE", (digest,))
+            cur.execute("SELECT id,otp_code,otp_expires_at FROM users WHERE LOWER(email)=%s FOR UPDATE", (email,))
             row = cur.fetchone()
-            now = datetime.utcnow()
-            if not row or row[3] is not None or row[2] <= now:
-                return jsonify({"error": "This password-reset session has expired. Request a new email."}), 400
+            if not row or not row[1] or row[1] != code or not row[1].startswith("R"):
+                return jsonify({"error": "Invalid password-reset code."}), 400
+            if row[2] and datetime.utcnow() > row[2]:
+                return jsonify({"error": "This code has expired. Request a new one."}), 400
             cur.execute("UPDATE users SET password_hash=%s,otp_code=NULL,otp_expires_at=NULL WHERE id=%s",
-                        (generate_password_hash(new_password), row[1]))
-            cur.execute("UPDATE email_action_tokens SET consumed_at=%s WHERE id=%s", (now, row[0]))
+                        (generate_password_hash(new_password), row[0]))
             conn.commit()
         return jsonify({"message": "Password updated successfully"}), 200
     except Exception:
