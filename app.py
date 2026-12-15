@@ -573,6 +573,46 @@ def init_workflow_db():
 init_workflow_db()
 
 
+def init_site_messages_db():
+    """Broadcast / popup messages managed by admin."""
+    if not db_pool:
+        return
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS site_messages (
+                    id SERIAL PRIMARY KEY,
+                    admin_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    message_type VARCHAR(20) NOT NULL DEFAULT 'popup',
+                    title VARCHAR(200) NOT NULL DEFAULT '',
+                    body_text TEXT NOT NULL DEFAULT '',
+                    image_url TEXT,
+                    button_label VARCHAR(80) DEFAULT 'Open',
+                    button_url TEXT,
+                    starts_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    ends_at TIMESTAMP NOT NULL,
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_site_messages_active ON site_messages(is_active, ends_at)")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_site_messages_type ON site_messages(message_type)")
+        conn.commit()
+    except Exception:
+        if conn:
+            conn.rollback()
+        logger.exception("site_messages DB initialization failed")
+    finally:
+        if conn:
+            release_db(conn)
+
+init_site_messages_db()
+
+
 
 RICH_HTML_MARKER = "[[TEMPAPER_RICH_HTML]]"
 _ALLOWED_RICH_TAGS = {
@@ -5469,18 +5509,20 @@ def admin_list_users():
             if q:
                 like = f"%{q}%"
                 cur.execute(
-                    """SELECT id, username, email, is_verified, COALESCE(credits,-1), COALESCE(is_admin,FALSE),
-                              COALESCE(is_suspended,FALSE), created_at, last_login
-                       FROM users
-                       WHERE username ILIKE %s OR email ILIKE %s
-                       ORDER BY id DESC LIMIT 200""",
+                    """SELECT u.id, u.username, u.email, u.is_verified, COALESCE(u.credits,-1), COALESCE(u.is_admin,FALSE),
+                              COALESCE(u.is_suspended,FALSE), u.created_at, u.last_login,
+                              (SELECT COUNT(*) FROM paper_projects pp WHERE pp.user_id = u.id) AS project_count
+                       FROM users u
+                       WHERE u.username ILIKE %s OR u.email ILIKE %s
+                       ORDER BY u.id DESC LIMIT 200""",
                     (like, like),
                 )
             else:
                 cur.execute(
-                    """SELECT id, username, email, is_verified, COALESCE(credits,-1), COALESCE(is_admin,FALSE),
-                              COALESCE(is_suspended,FALSE), created_at, last_login
-                       FROM users ORDER BY id DESC LIMIT 200"""
+                    """SELECT u.id, u.username, u.email, u.is_verified, COALESCE(u.credits,-1), COALESCE(u.is_admin,FALSE),
+                              COALESCE(u.is_suspended,FALSE), u.created_at, u.last_login,
+                              (SELECT COUNT(*) FROM paper_projects pp WHERE pp.user_id = u.id) AS project_count
+                       FROM users u ORDER BY u.id DESC LIMIT 200"""
                 )
             rows = cur.fetchall()
         users = []
@@ -5495,6 +5537,7 @@ def admin_list_users():
                 "is_suspended": bool(r[6]),
                 "created_at": r[7].isoformat() if r[7] else None,
                 "last_login": r[8].isoformat() if r[8] else None,
+                "project_count": int(r[9] or 0),
             })
         return jsonify({"users": users, "count": len(users)}), 200
     except Exception as e:
@@ -5581,6 +5624,51 @@ def admin_suspend_user():
     except Exception as e:
         _safe_rollback(conn)
         return jsonify({"error": "Could not update account"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/admin/delete-user", methods=["POST"])
+def admin_delete_user():
+    """Permanently delete a user and cascade-related rows."""
+    data = request.get_json(silent=True) or {}
+    admin_id = data.get("admin_id") or data.get("user_id")
+    admin, err = _require_admin(admin_id)
+    if err:
+        return err
+    target = data.get("target_user_id")
+    if not target or not str(target).isdigit():
+        return jsonify({"error": "target_user_id required"}), 400
+    if int(target) == int(admin[0]):
+        return jsonify({"error": "You cannot delete your own admin account"}), 400
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, username, email, COALESCE(is_admin,FALSE) FROM users WHERE id=%s",
+                (int(target),),
+            )
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"error": "Target user not found"}), 404
+            if row[3]:
+                return jsonify({"error": "Cannot delete another admin account"}), 400
+            cur.execute("DELETE FROM users WHERE id=%s RETURNING id, username, email", (int(target),))
+            deleted = cur.fetchone()
+        conn.commit()
+        _admin_log(admin[0], "delete_user", int(target), f"username={deleted[1]}; email={deleted[2]}")
+        return jsonify({
+            "message": "User deleted",
+            "user_id": deleted[0],
+            "username": deleted[1],
+            "email": deleted[2],
+        }), 200
+    except Exception as e:
+        _safe_rollback(conn)
+        logger.exception("admin_delete_user")
+        return jsonify({"error": "Could not delete user"}), 500
     finally:
         if conn:
             release_db(conn)
@@ -5768,6 +5856,312 @@ def admin_verify_otp():
         _safe_rollback(conn)
         logger.exception("admin_verify_otp")
         return jsonify({"error": "Verification failed"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+
+def _parse_message_datetime(value, field_name="ends_at"):
+    """Accept ISO datetime or date string; return datetime or raise ValueError."""
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError(f"{field_name} is required")
+    raw = raw.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(raw)
+    except Exception:
+        try:
+            dt = datetime.strptime(raw[:16], "%Y-%m-%dT%H:%M")
+        except Exception:
+            try:
+                dt = datetime.strptime(raw[:10], "%Y-%m-%d")
+            except Exception:
+                raise ValueError(f"Invalid {field_name}")
+    if dt.tzinfo is not None:
+        dt = dt.replace(tzinfo=None)
+    return dt
+
+
+def _serialize_site_message(row):
+    return {
+        "id": row[0],
+        "admin_user_id": row[1],
+        "message_type": row[2],
+        "title": row[3] or "",
+        "body_text": row[4] or "",
+        "image_url": row[5] or "",
+        "button_label": row[6] or "Open",
+        "button_url": row[7] or "",
+        "starts_at": row[8].isoformat() if row[8] else None,
+        "ends_at": row[9].isoformat() if row[9] else None,
+        "is_active": bool(row[10]),
+        "created_at": row[11].isoformat() if row[11] else None,
+    }
+
+
+@app.route("/admin/messages", methods=["GET"])
+def admin_list_messages():
+    uid = request.args.get("admin_id") or request.args.get("user_id")
+    admin, err = _require_admin(uid)
+    if err:
+        return err
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT id, admin_user_id, message_type, title, body_text, image_url,
+                          button_label, button_url, starts_at, ends_at, is_active, created_at
+                   FROM site_messages
+                   ORDER BY created_at DESC
+                   LIMIT 100"""
+            )
+            rows = cur.fetchall()
+        return jsonify({"messages": [_serialize_site_message(r) for r in rows], "count": len(rows)}), 200
+    except Exception as e:
+        logger.exception("admin_list_messages")
+        return jsonify({"error": "Could not load messages"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/admin/messages", methods=["POST"])
+def admin_create_message():
+    data = request.get_json(silent=True) or {}
+    admin_id = data.get("admin_id") or data.get("user_id")
+    admin, err = _require_admin(admin_id)
+    if err:
+        return err
+
+    message_type = str(data.get("message_type") or "popup").strip().lower()
+    if message_type not in ("popup", "notification", "both"):
+        return jsonify({"error": "message_type must be popup, notification, or both"}), 400
+
+    title = str(data.get("title") or "").strip()[:200]
+    body_text = str(data.get("body_text") or "").strip()
+    if not body_text and not data.get("image_url"):
+        return jsonify({"error": "Message text or image is required"}), 400
+    if len(body_text) > 12000:
+        return jsonify({"error": "Message text is too long"}), 400
+
+    image_url = str(data.get("image_url") or "").strip()
+    if image_url and not re.match(r"^https?://", image_url, re.I):
+        return jsonify({"error": "image_url must be an http(s) URL"}), 400
+    button_label = str(data.get("button_label") or "Open").strip()[:80] or "Open"
+    button_url = str(data.get("button_url") or "").strip()
+    if button_url and not re.match(r"^(https?://|mailto:|whatsapp:|tel:)", button_url, re.I):
+        return jsonify({"error": "button_url must be a valid link (http, https, mailto, whatsapp, tel)"}), 400
+
+    try:
+        ends_at = _parse_message_datetime(data.get("ends_at"), "ends_at")
+        starts_raw = data.get("starts_at")
+        starts_at = _parse_message_datetime(starts_raw, "starts_at") if starts_raw else datetime.utcnow()
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+
+    if ends_at <= starts_at:
+        return jsonify({"error": "ends_at must be after starts_at"}), 400
+
+    is_active = bool(data.get("is_active", True))
+    send_push = bool(data.get("send_push", True))
+
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO site_messages
+                   (admin_user_id, message_type, title, body_text, image_url, button_label, button_url,
+                    starts_at, ends_at, is_active)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   RETURNING id, admin_user_id, message_type, title, body_text, image_url,
+                             button_label, button_url, starts_at, ends_at, is_active, created_at""",
+                (
+                    int(admin[0]),
+                    message_type,
+                    title,
+                    body_text,
+                    image_url or None,
+                    button_label,
+                    button_url or None,
+                    starts_at,
+                    ends_at,
+                    is_active,
+                ),
+            )
+            row = cur.fetchone()
+        conn.commit()
+        _admin_log(admin[0], "create_message", None, f"id={row[0]}; type={message_type}; title={title[:80]}")
+
+        push_result = None
+        if is_active and send_push and message_type in ("notification", "both"):
+            try:
+                push_result = send_web_push_broadcast(
+                    title=title or "Monkey Scout",
+                    body=(body_text or "")[:220],
+                    url=button_url or "/dashboard.html",
+                    tag=f"site-msg-{row[0]}",
+                )
+            except Exception as push_err:
+                logger.warning("Broadcast push after message create failed: %s", push_err)
+                push_result = {"error": str(push_err)[:160]}
+
+        payload = {"message": _serialize_site_message(row), "created": True}
+        if push_result is not None:
+            payload["push"] = push_result
+        return jsonify(payload), 201
+    except Exception as e:
+        _safe_rollback(conn)
+        logger.exception("admin_create_message")
+        return jsonify({"error": "Could not create message"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/admin/messages/<int:message_id>", methods=["PATCH", "POST"])
+def admin_update_message(message_id):
+    data = request.get_json(silent=True) or {}
+    admin_id = data.get("admin_id") or data.get("user_id")
+    admin, err = _require_admin(admin_id)
+    if err:
+        return err
+
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT id, admin_user_id, message_type, title, body_text, image_url,
+                          button_label, button_url, starts_at, ends_at, is_active, created_at
+                   FROM site_messages WHERE id=%s""",
+                (message_id,),
+            )
+            existing = cur.fetchone()
+            if not existing:
+                return jsonify({"error": "Message not found"}), 404
+
+            message_type = str(data.get("message_type", existing[2])).strip().lower()
+            if message_type not in ("popup", "notification", "both"):
+                return jsonify({"error": "message_type must be popup, notification, or both"}), 400
+
+            title = str(data.get("title", existing[3] or "")).strip()[:200]
+            body_text = str(data.get("body_text", existing[4] or "")).strip()
+            if len(body_text) > 12000:
+                return jsonify({"error": "Message text is too long"}), 400
+            image_url = str(data.get("image_url", existing[5] or "")).strip()
+            if image_url and not re.match(r"^https?://", image_url, re.I):
+                return jsonify({"error": "image_url must be an http(s) URL"}), 400
+            button_label = str(data.get("button_label", existing[6] or "Open")).strip()[:80] or "Open"
+            button_url = str(data.get("button_url", existing[7] or "")).strip()
+            if button_url and not re.match(r"^(https?://|mailto:|whatsapp:|tel:)", button_url, re.I):
+                return jsonify({"error": "Invalid button_url"}), 400
+
+            starts_at = existing[8]
+            ends_at = existing[9]
+            if "starts_at" in data and data.get("starts_at"):
+                starts_at = _parse_message_datetime(data.get("starts_at"), "starts_at")
+            if "ends_at" in data and data.get("ends_at"):
+                ends_at = _parse_message_datetime(data.get("ends_at"), "ends_at")
+            if ends_at <= starts_at:
+                return jsonify({"error": "ends_at must be after starts_at"}), 400
+
+            is_active = bool(data.get("is_active", existing[10]))
+
+            cur.execute(
+                """UPDATE site_messages SET
+                     message_type=%s, title=%s, body_text=%s, image_url=%s,
+                     button_label=%s, button_url=%s, starts_at=%s, ends_at=%s, is_active=%s
+                   WHERE id=%s
+                   RETURNING id, admin_user_id, message_type, title, body_text, image_url,
+                             button_label, button_url, starts_at, ends_at, is_active, created_at""",
+                (
+                    message_type,
+                    title,
+                    body_text,
+                    image_url or None,
+                    button_label,
+                    button_url or None,
+                    starts_at,
+                    ends_at,
+                    is_active,
+                    message_id,
+                ),
+            )
+            row = cur.fetchone()
+        conn.commit()
+        _admin_log(admin[0], "update_message", None, f"id={message_id}; type={message_type}")
+        return jsonify({"message": _serialize_site_message(row), "updated": True}), 200
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except Exception as e:
+        _safe_rollback(conn)
+        logger.exception("admin_update_message")
+        return jsonify({"error": "Could not update message"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/admin/messages/<int:message_id>", methods=["DELETE"])
+def admin_delete_message(message_id):
+    data = request.get_json(silent=True) or {}
+    admin_id = data.get("admin_id") or data.get("user_id") or request.args.get("admin_id")
+    admin, err = _require_admin(admin_id)
+    if err:
+        return err
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM site_messages WHERE id=%s RETURNING id, title", (message_id,))
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"error": "Message not found"}), 404
+        conn.commit()
+        _admin_log(admin[0], "delete_message", None, f"id={row[0]}; title={row[1]}")
+        return jsonify({"message": "Deleted", "id": row[0]}), 200
+    except Exception as e:
+        _safe_rollback(conn)
+        logger.exception("admin_delete_message")
+        return jsonify({"error": "Could not delete message"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/messages/active", methods=["GET"])
+def list_active_messages():
+    """Public feed of currently active site messages for the dashboard."""
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT id, admin_user_id, message_type, title, body_text, image_url,
+                          button_label, button_url, starts_at, ends_at, is_active, created_at
+                   FROM site_messages
+                   WHERE is_active = TRUE
+                     AND starts_at <= CURRENT_TIMESTAMP
+                     AND ends_at >= CURRENT_TIMESTAMP
+                   ORDER BY created_at DESC
+                   LIMIT 50"""
+            )
+            rows = cur.fetchall()
+        messages = [_serialize_site_message(r) for r in rows]
+        popups = [m for m in messages if m["message_type"] in ("popup", "both")]
+        notifications = [m for m in messages if m["message_type"] in ("notification", "both")]
+        return jsonify({
+            "messages": messages,
+            "popups": popups,
+            "notifications": notifications,
+            "server_time": datetime.utcnow().isoformat() + "Z",
+        }), 200
+    except Exception as e:
+        logger.exception("list_active_messages")
+        return jsonify({"error": "Could not load messages", "messages": [], "popups": [], "notifications": []}), 500
     finally:
         if conn:
             release_db(conn)
