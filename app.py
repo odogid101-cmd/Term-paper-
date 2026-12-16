@@ -6,6 +6,13 @@ import secrets
 import string
 import logging
 import functools
+import io
+import zipfile
+import hashlib
+import base64
+from datetime import date, time
+from decimal import Decimal
+from uuid import UUID
 import difflib
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
@@ -14,7 +21,7 @@ from html import escape as html_escape, unescape as html_unescape
 # Production deployment note: run behind Gunicorn; configure DB_POOL_MAX per
 # process so (workers x instances x DB_POOL_MAX) stays below the Render DB limit.
 
-from flask import Flask, request, jsonify, Response
+from flask import Flask, request, jsonify, Response, send_file
 from flask_cors import CORS
 
 # Cache fallback
@@ -59,8 +66,9 @@ CORS(
         "http://localhost:3000",
         "http://localhost:5000",
         "https://localhost:3000",
+        "null",
     ]}},
-    allow_headers=["Content-Type", "Authorization", "X-Requested-With"],
+    allow_headers=["Content-Type", "Authorization", "X-Requested-With", "X-Recovery-Key"],
     methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     expose_headers=["Content-Type"],
 )
@@ -70,6 +78,7 @@ logger = logging.getLogger(__name__)
 
 import psycopg2
 from psycopg2 import pool
+from psycopg2.extras import Json
 import requests
 from werkzeug.security import generate_password_hash, check_password_hash
 from groq import Groq
@@ -7008,6 +7017,311 @@ def monkey_scout_quill_save():
         if conn:
             release_db(conn)
 
+
+
+
+
+# ---------------------------------------------------------------------------
+# Monkey Scout Recovery API
+# The Recovery Centre is a local HTML interface. It calls these endpoints on
+# this service. RECOVERY_ACCESS_KEY is a pre-shared device key, not a login.
+# Never expose these endpoints without this key: backups contain private user
+# records and environment secrets, and restore can overwrite a database.
+# ---------------------------------------------------------------------------
+RECOVERY_ACCESS_KEY = os.environ.get("RECOVERY_ACCESS_KEY", "").strip()
+
+_RECOVERY_ENV_KEYS = (
+    "GROQ_API_KEY", "GROQ_API_KEY_2", "GROQ_API_KEY_3", "GROQ_API_KEY_4",
+    "GROQ_API_KEY_5", "GROQ_API_KEYS", "GROQ_MODEL", "TAVILY_API_KEY",
+    "RESEND_API_KEY", "RESEND_FROM_EMAIL", "MONKEY_SCOUT_FRONTEND_URL",
+    "MONKEY_SCOUT_LOGO_URL", "IMGBB_API_KEY", "VAPID_PUBLIC_KEY",
+    "VAPID_PRIVATE_KEY", "VAPID_SUBJECT", "ADMIN_OWNER_EMAIL",
+    "ADMIN_SEED_PASSWORD", "ADMIN_PUSH_SECRET", "SITE_MESSAGE_CRON_SECRET",
+    "DB_POOL_MIN", "DB_POOL_MAX", "DB_CONNECT_TIMEOUT",
+)
+
+
+def _recovery_authorized():
+    supplied = request.headers.get("X-Recovery-Key", "")
+    return bool(RECOVERY_ACCESS_KEY) and secrets.compare_digest(supplied, RECOVERY_ACCESS_KEY)
+
+
+def _recovery_json_error(message, status=400):
+    return jsonify({"ok": False, "error": message}), status
+
+
+def _recovery_json_value(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {"__bytes_base64__": base64.b64encode(bytes(value)).decode("ascii")}
+    if isinstance(value, (list, tuple)):
+        return [_recovery_json_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _recovery_json_value(v) for k, v in value.items()}
+    return str(value)
+
+
+def _recovery_fernet():
+    if not RECOVERY_ACCESS_KEY:
+        raise RuntimeError("RECOVERY_ACCESS_KEY is not configured")
+    try:
+        from cryptography.fernet import Fernet
+    except Exception as exc:
+        raise RuntimeError("cryptography package is required for encrypted environment backups") from exc
+    digest = hashlib.sha256(RECOVERY_ACCESS_KEY.encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _recovery_env_text():
+    lines = ["# Monkey Scout environment backup. Set DATABASE_URL separately for the replacement database."]
+    for key in _RECOVERY_ENV_KEYS:
+        value = os.environ.get(key)
+        if value is None:
+            continue
+        # dotenv-compatible quoting; preserve multiline secrets safely.
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        lines.append(f'{key}="{escaped}"')
+    return "\n".join(lines) + "\n"
+
+
+def _recovery_table_names(cur):
+    cur.execute("""SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename""")
+    names = [row[0] for row in cur.fetchall()]
+    # Parent tables before dependent tables. The loop also tolerates cycles.
+    cur.execute("""
+        SELECT child.relname, parent.relname
+        FROM pg_constraint c
+        JOIN pg_class child ON child.oid=c.conrelid
+        JOIN pg_namespace ns ON ns.oid=child.relnamespace
+        JOIN pg_class parent ON parent.oid=c.confrelid
+        WHERE c.contype='f' AND ns.nspname='public'
+    """)
+    deps = {n: set() for n in names}
+    for child, parent in cur.fetchall():
+        if child in deps and parent in deps and child != parent:
+            deps[child].add(parent)
+    ordered, remaining = [], set(names)
+    while remaining:
+        ready = sorted(n for n in remaining if not (deps[n] & remaining))
+        if not ready:  # cyclic references: defer these until the end
+            ordered.extend(sorted(remaining)); break
+        ordered.extend(ready)
+        remaining.difference_update(ready)
+    return ordered
+
+
+@app.route("/recovery/status", methods=["GET", "OPTIONS"])
+def recovery_status():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not _recovery_authorized():
+        return _recovery_json_error("Recovery access is not configured or the local device key is invalid.", 401)
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database(), CURRENT_TIMESTAMP")
+            db_name, server_time = cur.fetchone()
+            cur.execute("SELECT COUNT(*) FROM pg_tables WHERE schemaname='public'")
+            table_count = cur.fetchone()[0]
+        return jsonify({"ok": True, "service": "Monkey Scout API", "database": db_name,
+                        "table_count": table_count, "server_time": server_time.isoformat(),
+                        "environment_backup": True, "database_backup": True})
+    except Exception as exc:
+        logger.exception("Recovery status failed")
+        return _recovery_json_error("Could not inspect the connected database: " + str(exc)[:180], 503)
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/recovery/backup", methods=["GET", "OPTIONS"])
+def recovery_download_backup():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not _recovery_authorized():
+        return _recovery_json_error("Recovery access is not configured or the local device key is invalid.", 401)
+    conn = None
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            table_names = _recovery_table_names(cur)
+            tables = {}
+            for table in table_names:
+                cur.execute('SELECT * FROM public."' + table.replace('"', '""') + '"')
+                columns = [d.name for d in cur.description]
+                rows = [[_recovery_json_value(v) for v in row] for row in cur.fetchall()]
+                tables[table] = {"columns": columns, "rows": rows}
+        include_environment = request.args.get("include_env", "true").lower() not in ("0", "false", "no")
+        env_encrypted = None
+        if include_environment:
+            env_text = _recovery_env_text()
+            env_encrypted = _recovery_fernet().encrypt(env_text.encode("utf-8"))
+        manifest = {
+            "format": "monkey-scout-recovery-v1",
+            "created_at": datetime.utcnow().isoformat() + "Z",
+            "database": "PostgreSQL",
+            "table_count": len(tables),
+            "includes_encrypted_environment": bool(include_environment),
+            "tables": {name: len(data["rows"]) for name, data in tables.items()},
+            "note": "Data-only backup. Restore requires a compatible Monkey Scout app.py to create the database schema first. DATABASE_URL is intentionally excluded from the environment backup."
+        }
+        payload = io.BytesIO()
+        with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("manifest.json", json.dumps(manifest, indent=2))
+            archive.writestr("database.json", json.dumps({"format": manifest["format"], "tables": tables}, ensure_ascii=False))
+            if env_encrypted is not None:
+                archive.writestr("environment.enc", env_encrypted)
+        payload.seek(0)
+        filename = "MonkeyScout_Full_Backup_" + datetime.utcnow().strftime("%Y%m%d_%H%M%S") + ".zip"
+        return send_file(payload, mimetype="application/zip", as_attachment=True, download_name=filename)
+    except Exception as exc:
+        logger.exception("Recovery backup failed")
+        return _recovery_json_error("Backup could not be created: " + str(exc)[:180], 500)
+    finally:
+        if conn:
+            release_db(conn)
+
+
+@app.route("/recovery/environment", methods=["GET", "OPTIONS"])
+def recovery_download_environment():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not _recovery_authorized():
+        return _recovery_json_error("Recovery access is not configured or the local device key is invalid.", 401)
+    # This is intentionally a separate, explicitly requested plaintext download
+    # for manual import into Render. The full ZIP contains the encrypted version.
+    return Response(_recovery_env_text(), mimetype="text/plain",
+                    headers={"Content-Disposition": 'attachment; filename="monkey-scout.env"',
+                             "Cache-Control": "no-store"})
+
+
+@app.route("/recovery/environment/encrypted", methods=["GET", "OPTIONS"])
+def recovery_download_encrypted_environment():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not _recovery_authorized():
+        return _recovery_json_error("Recovery access is not configured or the local device key is invalid.", 401)
+    try:
+        encrypted = _recovery_fernet().encrypt(_recovery_env_text().encode("utf-8"))
+        return Response(encrypted, mimetype="application/octet-stream",
+                        headers={"Content-Disposition": 'attachment; filename="environment.enc"',
+                                 "Cache-Control": "no-store"})
+    except Exception as exc:
+        return _recovery_json_error("Could not create encrypted environment backup: " + str(exc)[:140], 500)
+
+
+@app.route("/recovery/environment/decrypt", methods=["POST", "OPTIONS"])
+def recovery_decrypt_environment():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not _recovery_authorized():
+        return _recovery_json_error("Recovery access is not configured or the local device key is invalid.", 401)
+    uploaded = request.files.get("file")
+    if not uploaded:
+        return _recovery_json_error("Choose the environment.enc file from your backup.")
+    try:
+        plain = _recovery_fernet().decrypt(uploaded.read())
+        return Response(plain, mimetype="text/plain",
+                        headers={"Content-Disposition": 'attachment; filename="monkey-scout.env"',
+                                 "Cache-Control": "no-store"})
+    except Exception:
+        return _recovery_json_error("This environment backup cannot be decrypted with the currently configured recovery key.", 400)
+
+
+@app.route("/recovery/restore", methods=["POST", "OPTIONS"])
+def recovery_restore_database():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    if not _recovery_authorized():
+        return _recovery_json_error("Recovery access is not configured or the local device key is invalid.", 401)
+    if request.form.get("confirm_overwrite") != "true":
+        return _recovery_json_error("Explicit restore confirmation is required.", 400)
+    uploaded = request.files.get("backup")
+    if not uploaded:
+        return _recovery_json_error("Choose a Monkey Scout full backup ZIP.")
+    if uploaded.content_length and uploaded.content_length > 500 * 1024 * 1024:
+        return _recovery_json_error("Backup exceeds the 500 MB upload limit.", 413)
+    conn = None
+    try:
+        raw = uploaded.read()
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as archive:
+            if "manifest.json" not in archive.namelist() or "database.json" not in archive.namelist():
+                return _recovery_json_error("This ZIP is missing the required Monkey Scout backup files.", 400)
+            manifest = json.loads(archive.read("manifest.json"))
+            data = json.loads(archive.read("database.json"))
+        if manifest.get("format") != "monkey-scout-recovery-v1" or data.get("format") != "monkey-scout-recovery-v1":
+            return _recovery_json_error("Unsupported backup format.", 400)
+        conn = get_db()
+        with conn.cursor() as cur:
+            existing = _recovery_table_names(cur)
+            backup_tables = data.get("tables", {})
+            missing = sorted(set(backup_tables) - set(existing))
+            if missing:
+                return _recovery_json_error("The new database is missing tables from the backup. Deploy a compatible Monkey Scout app.py first: " + ", ".join(missing[:8]), 409)
+            # Clear current public tables and restore in dependency order.
+            if existing:
+                quoted = ", ".join('public."' + n.replace('"', '""') + '"' for n in existing)
+                cur.execute("TRUNCATE TABLE " + quoted + " RESTART IDENTITY CASCADE")
+            for table in existing:
+                block = backup_tables.get(table)
+                if not block:
+                    continue
+                cols = block.get("columns", [])
+                if not cols:
+                    continue
+                quoted_table = 'public."' + table.replace('"', '""') + '"'
+                quoted_cols = ", ".join('"' + c.replace('"', '""') + '"' for c in cols)
+                placeholders = ", ".join(["%s"] * len(cols))
+                cur.execute("SELECT column_name, data_type, udt_name FROM information_schema.columns WHERE table_schema='public' AND table_name=%s", (table,))
+                type_map = {name: (dtype, udt) for name, dtype, udt in cur.fetchall()}
+                for row in block.get("rows", []):
+                    if len(row) != len(cols):
+                        raise ValueError("Invalid row data in table " + table)
+                    # psycopg2 adapts Python dict/list as JSON only when wrapped.
+                    adapted = []
+                    for column_name, value in zip(cols, row):
+                        dtype, udt = type_map.get(column_name, ("", ""))
+                        if isinstance(value, dict) and "__bytes_base64__" in value:
+                            value = psycopg2.Binary(base64.b64decode(value["__bytes_base64__"]))
+                        elif dtype in ("json", "jsonb") and isinstance(value, (dict, list)):
+                            value = Json(value)
+                        adapted.append(value)
+                    cur.execute("INSERT INTO " + quoted_table + " (" + quoted_cols + ") VALUES (" + placeholders + ")", adapted)
+            # Reset serial/identity sequences to the restored maximum values.
+            for table in existing:
+                cur.execute("""SELECT column_name FROM information_schema.columns
+                               WHERE table_schema='public' AND table_name=%s
+                               AND (column_default LIKE 'nextval%%' OR is_identity='YES')""", (table,))
+                for (column,) in cur.fetchall():
+                    cur.execute("SELECT pg_get_serial_sequence(%s,%s)", ("public." + table, column))
+                    seq = cur.fetchone()[0]
+                    if seq:
+                        cur.execute('SELECT MAX("' + column.replace('"', '""') + '") FROM public."' + table.replace('"', '""') + '"')
+                        maximum = cur.fetchone()[0]
+                        if maximum is not None:
+                            cur.execute("SELECT setval(%s, %s, true)", (seq, maximum))
+            conn.commit()
+        return jsonify({"ok": True, "message": "Database restoration completed.",
+                        "restored_tables": len(backup_tables),
+                        "restored_rows": sum(len(v.get("rows", [])) for v in backup_tables.values()),
+                        "backup_created_at": manifest.get("created_at")})
+    except Exception as exc:
+        if conn:
+            try: conn.rollback()
+            except Exception: pass
+        logger.exception("Recovery restore failed")
+        return _recovery_json_error("Restoration failed. The transaction was rolled back: " + str(exc)[:180], 500)
+    finally:
+        if conn:
+            release_db(conn)
 
 
 if __name__ == "__main__":
