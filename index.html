@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101713">
+<title>Monkey Scout — Recovery Centre</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1210;--panel:#151d19;--panel2:#1b2620;--line:#29372f;--text:#eef5ef;--muted:#9aaba0;--green:#36c879;--green2:#1c9d5b;--red:#ff7777}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(900px 420px at 50% -150px,#1d3b2a 0%,transparent 70%),var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh;padding:24px 14px 48px}
+main{width:min(760px,100%);margin:auto}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0 24px}.brand{display:flex;align-items:center;gap:12px}.logo{width:44px;height:44px;border-radius:14px;background:#173b28;display:grid;place-items:center;color:var(--green);font-size:23px}.brand strong{display:block;font-size:18px}.brand span,.muted{color:var(--muted);font-size:13px}.pill{border:1px solid var(--line);border-radius:999px;padding:6px 10px;color:var(--muted);font-size:12px}.hero{margin-bottom:20px}.hero h1{font-size:clamp(27px,6vw,38px);line-height:1.1;margin:0 0 8px;letter-spacing:-.8px}.hero p{margin:0;color:var(--muted)}.card{background:linear-gradient(145deg,var(--panel),#121915);border:1px solid var(--line);border-radius:18px;padding:18px;margin:14px 0;box-shadow:0 12px 35px #0002}.card h2{font-size:17px;margin:0 0 5px}.card p{margin:0 0 14px;color:var(--muted);font-size:13px}.actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.btn{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:var(--panel2);color:var(--text);font-weight:650;font-size:14px;cursor:pointer;min-height:46px}.btn.primary{background:linear-gradient(135deg,var(--green),var(--green2));color:#062011;border:0}.btn:disabled{opacity:.55;cursor:wait}.status{padding:12px 14px;border-radius:12px;background:#101713;border:1px solid var(--line);color:var(--muted);font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere}.status.ok{border-color:#286b47;color:#b9f3ce}.status.bad{border-color:#7d3434;color:#ffc0c0}.filepick{display:block;border:1px dashed #496454;border-radius:12px;padding:14px;color:var(--muted);font-size:13px;margin:10px 0}.filepick input{display:block;width:100%;margin-top:9px;color:var(--text)}.warning{font-size:12px;color:#d8c79a;margin-top:12px}.footer{text-align:center;color:#718078;font-size:12px;margin:24px 0}.hidden{display:none!important}.download-ready{display:none;margin-top:12px;padding:14px;border:1px solid #286b47;border-radius:12px;background:#102219}.download-ready.show{display:block}.download-ready a{display:block;text-align:center;margin-top:10px;padding:13px 16px;border-radius:10px;background:linear-gradient(135deg,var(--green),var(--green2));color:#062011;text-decoration:none;font-weight:750}.download-ready small{display:block;color:var(--muted);margin-top:7px}@media(max-width:520px){body{padding:16px 12px 36px}.card{padding:15px}.actions{grid-template-columns:1fr}.top{margin-top:2px}}
+</style>
+<script src="config.js"></script>
+</head>
+<body>
+<main>
+  <header class="top"><div class="brand"><div class="logo">M</div><div><strong>Monkey Scout</strong><span>Recovery Centre</span></div></div><span class="pill">Local control panel</span></header>
+  <section class="hero"><h1>Backup &amp; Recovery</h1><p>Keep a copy of Monkey Scout safe on your phone. Download backups now and restore them to a replacement Render service when needed.</p></section>
+  <section class="card"><h2>Connection</h2><p>Connected API address and database status.</p><div id="connection" class="status">Checking connection…</div><div style="margin-top:10px"><button class="btn" id="checkBtn">Check connection</button></div></section>
+  <section class="card"><h2>Download backups</h2><p>Save these files somewhere safe on your phone. The full backup includes the PostgreSQL records and an encrypted environment backup.</p><div class="actions"><button class="btn primary" id="fullBtn">↓ Download full backup</button><button class="btn" id="dbBtn">↓ Download database backup</button><button class="btn" id="envBtn">↓ Download environment (.env)</button><button class="btn" id="envEncBtn">↓ Download encrypted environment</button></div><div class="warning">The .env download contains private API keys and service secrets. Keep it private. The full ZIP stores the environment file encrypted.</div></section>
+  <section class="card"><h2>Restore database</h2><p>Use a full backup ZIP after creating a replacement PostgreSQL database and deploying a compatible Monkey Scout API service.</p><label class="filepick">Choose full backup ZIP<input id="backupFile" type="file" accept=".zip,application/zip"></label><button class="btn primary" id="restoreBtn">Upload and restore database</button><div class="warning">Restoration replaces the contents of the connected database. Only use this on the new, empty database created for recovery.</div></section>
+  <section class="card"><h2>Recover environment file</h2><p>If you need to import your saved environment into Render, choose the encrypted environment file. The API will decrypt it and download a .env file for manual import.</p><label class="filepick">Choose environment.enc<input id="envFile" type="file" accept=".enc,application/octet-stream"></label><button class="btn" id="decryptBtn">Decrypt and download .env</button></section>
+  <div id="downloadReady" class="download-ready" aria-live="polite"><strong id="downloadTitle">Your file is ready</strong><a id="saveFileLink" href="#" download>Tap here to save the file to your phone</a><small>After tapping, check your phone’s Downloads folder. Keep this page open until the save starts.</small></div><div id="message" class="status" aria-live="polite">Ready.</div>
+  <p class="footer">Monkey Scout Recovery Centre · Keep your backup files private.</p>
+</main>
+<script>
+(() => {
+  const cfg = window.MONKEY_SCOUT_RECOVERY || {};
+  const api = String(cfg.apiBaseUrl || '').replace(/\/$/, '');
+  const key = String(cfg.recoveryKey || '');
+  const $ = id => document.getElementById(id);
+  const message = $('message');
+  let activeDownloadUrl = null;
+  function setMessage(text, type='') { message.textContent=text; message.className='status'+(type?' '+type:''); }
+  function headers(extra={}) { return {'X-Recovery-Key':key,...extra}; }
+  function ensureConfig() { if (!api || !key || key.includes('PASTE_')) throw new Error('Open config.js and enter your Render API URL and the recovery key first.'); }
+  async function request(path, options={}) {
+    ensureConfig();
+    const res = await fetch(api+path,{...options,headers:headers(options.headers||{})});
+    if (!res.ok) { let detail='Request failed ('+res.status+')'; try { const j=await res.json(); detail=j.error||detail; } catch(_){} throw new Error(detail); }
+    return res;
+  }
+  function showSaveLink(blob, filename) {
+    if (activeDownloadUrl) URL.revokeObjectURL(activeDownloadUrl);
+    activeDownloadUrl = URL.createObjectURL(blob);
+    const link = $('saveFileLink');
+    link.href = activeDownloadUrl;
+    link.download = filename;
+    $('downloadTitle').textContent = filename + ' is ready';
+    $('downloadReady').classList.add('show');
+    $('downloadReady').scrollIntoView({behavior:'smooth',block:'center'});
+  }
+  async function download(path, filename) {
+    const res=await request(path);
+    const blob=await res.blob();
+    if (!blob.size) throw new Error('The server returned an empty file. Please try again.');
+    showSaveLink(blob, filename);
+  }
+  async function busy(button, task) { button.disabled=true; try { await task(); } catch(e) { setMessage(e.message||String(e),'bad'); } finally { button.disabled=false; } }
+  async function check() {
+    const box=$('connection'); box.textContent='Checking…'; box.className='status';
+    try { const r=await request('/recovery/status'); const d=await r.json(); box.textContent='Connected to '+d.service+'\nDatabase: '+d.database+'\nTables: '+d.table_count+'\nServer time: '+d.server_time; box.className='status ok'; setMessage('Connection successful.','ok'); }
+    catch(e) { box.textContent=e.message; box.className='status bad'; setMessage(e.message,'bad'); }
+  }
+  $('checkBtn').addEventListener('click',()=>busy($('checkBtn'),check));
+  $('fullBtn').addEventListener('click',()=>busy($('fullBtn'),async()=>{setMessage('Preparing full backup…'); await download('/recovery/backup','MonkeyScout_Full_Backup.zip');setMessage('Your full backup is ready. Tap the green save link above to save it to your phone.','ok');}));
+  $('dbBtn').addEventListener('click',()=>busy($('dbBtn'),async()=>{setMessage('Preparing database backup…'); await download('/recovery/backup?include_env=false','MonkeyScout_Database_Backup.zip');setMessage('Your database backup is ready. Tap the green save link above to save it to your phone.','ok');}));
+  $('envBtn').addEventListener('click',()=>busy($('envBtn'),async()=>{setMessage('Preparing environment file…'); await download('/recovery/environment','monkey-scout.env');setMessage('Your environment file is ready. Tap the green save link above. Keep it private.','ok');}));
+  $('envEncBtn').addEventListener('click',()=>busy($('envEncBtn'),async()=>{setMessage('Preparing encrypted environment backup…'); await download('/recovery/environment/encrypted','environment.enc');setMessage('Your encrypted environment file is ready. Tap the green save link above.','ok');}));
+  $('restoreBtn').addEventListener('click',()=>busy($('restoreBtn'),async()=>{
+    const file=$('backupFile').files[0]; if(!file) throw new Error('Choose a full backup ZIP first.');
+    if(!confirm('This will replace all data in the database connected to this API. Continue only if this is your new, empty recovery database.')) return;
+    setMessage('Uploading backup and restoring database. Keep this page open…');
+    const form=new FormData();form.append('backup',file);form.append('confirm_overwrite','true');
+    const res=await request('/recovery/restore',{method:'POST',body:form});const data=await res.json();
+    setMessage('Restoration completed. Tables: '+data.restored_tables+' · Rows: '+data.restored_rows+'. Check your Monkey Scout website and files.','ok');
+  }));
+  $('decryptBtn').addEventListener('click',()=>busy($('decryptBtn'),async()=>{
+    const file=$('envFile').files[0];if(!file)throw new Error('Choose environment.enc first.');
+    setMessage('Decrypting environment backup…');const form=new FormData();form.append('file',file);
+    const res=await request('/recovery/environment/decrypt',{method:'POST',body:form});const blob=await res.blob();if(!blob.size)throw new Error('The server returned an empty environment file.');showSaveLink(blob,'monkey-scout.env');setMessage('The decrypted .env file is ready. Tap the green save link above. Import it manually into the replacement Render Web Service, then replace DATABASE_URL with the new database URL.','ok');
+  }));
+  if(api && key && !key.includes('PASTE_')) check(); else { $('connection').textContent='Set your Render API URL and recovery key in config.js to connect.'; }
+})();
+</script>
+</body>
+</html>
