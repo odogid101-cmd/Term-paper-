@@ -464,6 +464,9 @@ def init_db():
             cur.execute("CREATE INDEX IF NOT EXISTS idx_users_guest_device ON users(guest_device_id) WHERE is_guest = TRUE")
             # Ensure every existing user has unlimited credits while payment API is pending
             cur.execute("UPDATE users SET credits = -1 WHERE credits IS NULL OR credits >= 0")
+            # Terms acceptance fields
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMP")
+            cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version TEXT")
             # Expire old guest rows (best-effort cleanup on boot)
             cur.execute(
                 """DELETE FROM users
