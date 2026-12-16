@@ -10,3 +10,4 @@ gunicorn
 python-dotenv
 pywebpush
 py-vapid
+cryptography
