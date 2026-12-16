@@ -595,12 +595,23 @@ def init_site_messages_db():
                     starts_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     ends_at TIMESTAMP NOT NULL,
                     is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                    send_push BOOLEAN NOT NULL DEFAULT FALSE,
+                    last_push_sent_at TIMESTAMP NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )
                 """
             )
             cur.execute("CREATE INDEX IF NOT EXISTS idx_site_messages_active ON site_messages(is_active, ends_at)")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_site_messages_type ON site_messages(message_type)")
+            # Existing messages default to no repeat pushes; newly published messages
+            # store the admin's explicit checkbox choice.
+            # On an existing database, preserve the old admin form's checked-by-default
+            # behaviour for existing messages. Then set the default for future rows to false;
+            # new rows always receive the explicit checkbox value in the INSERT.
+            cur.execute("ALTER TABLE site_messages ADD COLUMN IF NOT EXISTS send_push BOOLEAN NOT NULL DEFAULT TRUE")
+            cur.execute("ALTER TABLE site_messages ADD COLUMN IF NOT EXISTS last_push_sent_at TIMESTAMP NULL")
+            cur.execute("UPDATE site_messages SET last_push_sent_at=CURRENT_TIMESTAMP WHERE send_push=TRUE AND last_push_sent_at IS NULL AND message_type IN ('notification','both')")
+            cur.execute("ALTER TABLE site_messages ALTER COLUMN send_push SET DEFAULT FALSE")
         conn.commit()
     except Exception:
         if conn:
@@ -5974,8 +5985,9 @@ def admin_create_message():
             cur.execute(
                 """INSERT INTO site_messages
                    (admin_user_id, message_type, title, body_text, image_url, button_label, button_url,
-                    starts_at, ends_at, is_active)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    starts_at, ends_at, is_active, send_push, last_push_sent_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                           CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END)
                    RETURNING id, admin_user_id, message_type, title, body_text, image_url,
                              button_label, button_url, starts_at, ends_at, is_active, created_at""",
                 (
@@ -5989,6 +6001,8 @@ def admin_create_message():
                     starts_at,
                     ends_at,
                     is_active,
+                    send_push,
+                    bool(send_push and message_type in ("notification", "both")),
                 ),
             )
             row = cur.fetchone()
@@ -6153,18 +6167,88 @@ def list_active_messages():
         messages = [_serialize_site_message(r) for r in rows]
         popups = [m for m in messages if m["message_type"] in ("popup", "both")]
         notifications = [m for m in messages if m["message_type"] in ("notification", "both")]
-        return jsonify({
+        response = jsonify({
             "messages": messages,
             "popups": popups,
             "notifications": notifications,
             "server_time": datetime.utcnow().isoformat() + "Z",
-        }), 200
+        })
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        return response, 200
     except Exception as e:
         logger.exception("list_active_messages")
         return jsonify({"error": "Could not load messages", "messages": [], "popups": [], "notifications": []}), 500
     finally:
         if conn:
             release_db(conn)
+
+
+@app.route("/cron/site-message-push", methods=["POST"])
+def cron_site_message_push():
+    """Protected cron endpoint: repeat opted-in phone notifications every 20 minutes.
+
+    Configure an external scheduler to POST this endpoint every 20 minutes and
+    send the X-Cron-Secret header matching SITE_MESSAGE_CRON_SECRET.
+    """
+    expected = os.environ.get("SITE_MESSAGE_CRON_SECRET", "").strip()
+    supplied = str(request.headers.get("X-Cron-Secret") or "").strip()
+    if not expected:
+        return jsonify({"error": "SITE_MESSAGE_CRON_SECRET is not configured"}), 503
+    if not supplied or not secrets.compare_digest(supplied, expected):
+        return jsonify({"error": "Unauthorized"}), 401
+    if not _push_available():
+        return jsonify({"error": "Web Push VAPID keys are not configured"}), 503
+
+    conn = None
+    due_messages = []
+    try:
+        conn = get_db()
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT id, title, body_text, button_url
+                   FROM site_messages
+                   WHERE is_active = TRUE
+                     AND send_push = TRUE
+                     AND message_type IN ('notification', 'both')
+                     AND starts_at <= CURRENT_TIMESTAMP
+                     AND ends_at >= CURRENT_TIMESTAMP
+                     AND (last_push_sent_at IS NULL OR
+                          last_push_sent_at <= CURRENT_TIMESTAMP - INTERVAL '20 minutes')
+                   ORDER BY created_at ASC
+                   FOR UPDATE SKIP LOCKED"""
+            )
+            due_messages = cur.fetchall()
+            if due_messages:
+                ids = [int(row[0]) for row in due_messages]
+                cur.execute(
+                    "UPDATE site_messages SET last_push_sent_at=CURRENT_TIMESTAMP WHERE id = ANY(%s)",
+                    (ids,),
+                )
+        conn.commit()
+    except Exception as e:
+        if conn:
+            _safe_rollback(conn)
+        logger.exception("site message push scheduler query failed")
+        return jsonify({"error": "Could not find due messages"}), 500
+    finally:
+        if conn:
+            release_db(conn)
+
+    results = []
+    for message_id, title, body_text, button_url in due_messages:
+        try:
+            result = send_web_push_broadcast(
+                title=title or "Monkey Scout update",
+                body=(body_text or "")[:220],
+                url=button_url or "/dashboard.html",
+                tag=f"site-msg-{message_id}",
+            )
+            results.append({"id": message_id, **result})
+        except Exception as push_err:
+            logger.exception("Repeating site message push failed for id=%s", message_id)
+            results.append({"id": message_id, "error": str(push_err)[:160]})
+
+    return jsonify({"processed": len(due_messages), "results": results}), 200
 
 
 @app.route("/admin/update-user", methods=["POST"])
